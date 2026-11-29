@@ -1,6 +1,8 @@
 """pricewatch.parsers.fetch: защита от SSRF, закрепление адреса, перенаправления, пределы размера и времени.
 
-Сеть не нужна: транспорт подменён и записывает, куда ушёл бы каждый запрос.
+Сеть не нужна: коннектор подменён и записывает, куда ушёл бы каждый запрос — на какой адрес, с каким именем для TLS
+и с какими заголовками (запрос представлен как httpx2.Request только для удобства проверок). Настоящий curl_cffi
+(закрепление адреса, имя в TLS, прокси окружения) проверяется в tests/security/test_curl_connector.py.
 """
 
 import gzip
@@ -11,21 +13,13 @@ import httpx2
 import pytest
 
 from pricewatch.domain.errors import ErrorCode, PriceWatcherError
+from connector_fakes import Recorder
+
 from pricewatch.parsers.fetch import MAX_REDIRECTS, FetchResponse, SafeFetcher, is_public_address
 from pricewatch.parsers.urls import normalize_url
 
 PUBLIC = ipaddress.ip_address("93.184.216.34")
 PUBLIC_2 = ipaddress.ip_address("93.184.216.35")
-
-
-class Recorder:
-    def __init__(self, respond: Callable[[httpx2.Request], httpx2.Response]) -> None:
-        self.requests: list[httpx2.Request] = []
-        self._respond = respond
-
-    def __call__(self, request: httpx2.Request) -> httpx2.Response:
-        self.requests.append(request)
-        return self._respond(request)
 
 
 def fetcher(respond: Callable[[httpx2.Request], httpx2.Response], resolve: dict[str, list] | Callable | None = None, **kwargs):  # type: ignore[no-untyped-def]
@@ -37,7 +31,7 @@ def fetcher(respond: Callable[[httpx2.Request], httpx2.Response], resolve: dict[
             return table(host)
         return table.get(host, [PUBLIC])
 
-    return SafeFetcher(resolver=resolver, transport=httpx2.MockTransport(recorder), **kwargs), recorder
+    return SafeFetcher(resolver=resolver, connector=recorder, **kwargs), recorder
 
 
 def ok(body: bytes = b"<html>ok</html>", content_type: str = "text/html; charset=utf-8") -> Callable:
@@ -99,15 +93,6 @@ def test_status_and_body_returned_as_is_for_adapter() -> None:
 )
 def test_text_decoding(content_type: str, body: bytes, text: str) -> None:
     assert FetchResponse(200, normalize_url("https://shop.example/"), content_type, body).text() == text
-
-
-def test_proxy_from_environment_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HTTPS_PROXY", "http://10.0.0.1:3128")
-    client, recorder = fetcher(ok())
-
-    fetch(client, "https://shop.example/p")
-
-    assert recorder.requests[0].url.host == "93.184.216.34"
 
 
 # --- внутренние адреса ---
@@ -331,7 +316,7 @@ def test_network_failures_become_timeout(failure: Exception) -> None:
         fetch(client, "https://shop.example/p")
 
     assert caught.value.code is ErrorCode.TIMEOUT
-    assert caught.value.__cause__ is failure  # причина сохраняется для журнала
+    assert caught.value.__cause__.__cause__ is failure  # причина сохраняется для журнала
 
 
 # --- cookies магазина ---

@@ -5,6 +5,7 @@ from io import BytesIO
 
 import httpx2
 import pytest
+from connector_fakes import Recorder
 from PIL import Image
 
 from pricewatch.domain.errors import ErrorCode, PriceWatcherError
@@ -22,7 +23,7 @@ def loader(status: int = 200, body: bytes = b"", resolve: ipaddress.IPv4Address 
         seen.append(request)
         return httpx2.Response(status, content=body, headers={"content-type": "image/jpeg"})
 
-    fetcher = SafeFetcher(resolver=lambda host: [resolve], transport=httpx2.MockTransport(respond), max_bytes=MAX_INPUT_BYTES)
+    fetcher = SafeFetcher(resolver=lambda host: [resolve], connector=Recorder(respond), max_bytes=MAX_INPUT_BYTES)
     return ImageLoader(fetcher), seen
 
 
