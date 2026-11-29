@@ -1,4 +1,7 @@
-"""pricewatch.domain.charts: точки по московским дням, график магазина и график суммы."""
+"""pricewatch.domain.charts: точки по московским дням, график магазина и график суммы.
+
+Правила графиков без скачков и дыр — решение владельца 28.11.2026: новый товар до первой цены считается по ней,
+удалённый не участвует вовсе, день без новой цены держит последнюю известную с подписью почему."""
 
 from datetime import UTC, date, datetime, timedelta
 
@@ -88,16 +91,23 @@ def test_store_chart_days_before_first_check_have_no_data() -> None:
     assert points[0].label == "30 сен · нет данных"
 
 
-def test_store_chart_stale_days_have_no_value() -> None:
+def test_store_chart_stale_days_keep_last_price_with_reason() -> None:
     points = store_chart(item(bound(seen(day_at(9), 100_000))), 1, ChartRange.WEEK, NOW)
 
-    assert points[-1] == ChartPoint(date(2026, 10, 6), None, "6 окт · цена не актуальна", PointStatus.STALE)
+    assert points[-1] == ChartPoint(date(2026, 10, 6), 100_000, f"6 окт · цена не актуальна, последняя цена 1 000{NBSP}₽", PointStatus.OK)
 
 
-def test_store_chart_out_of_stock_day() -> None:
+def test_store_chart_out_of_stock_day_keeps_last_price() -> None:
     points = store_chart(item(bound(seen(day_at(2), 100_000), seen(day_at(1), None))), 1, ChartRange.WEEK, NOW)
 
-    assert (points[-1].status, points[-1].value_minor, points[-1].label) == (PointStatus.NO_DATA, None, "6 окт · нет в наличии")
+    assert (points[-1].status, points[-1].value_minor) == (PointStatus.OK, 100_000)
+    assert points[-1].label == f"6 окт · нет в наличии, последняя цена 1 000{NBSP}₽"
+
+
+def test_store_chart_out_of_stock_before_any_price_has_no_value() -> None:
+    points = store_chart(item(bound(seen(day_at(2), None), seen(day_at(1), 100_000))), 1, ChartRange.WEEK, NOW)
+
+    assert (points[-3].value_minor, points[-3].label) == (None, "4 окт · нет в наличии")
 
 
 def test_store_chart_ignores_unconfirmed_prices() -> None:
@@ -146,30 +156,34 @@ def test_sum_chart_uses_todays_quantities_for_past_days() -> None:
 
     points = sum_chart([lamp, chair], ChartRange.WEEK, NOW)
 
-    assert [p.value_minor for p in points[-4:]] == [None, 250_000, 210_000, 210_000]
+    # 3 октября стула ещё не было: он считается по своей первой цене — линия без скачка в день его появления.
+    assert [p.value_minor for p in points[-4:]] == [250_000, 250_000, 210_000, 210_000]
     assert points[-1].label == f"6 окт · 2 100{NBSP}₽"
 
 
-def test_sum_chart_does_not_treat_missing_stock_as_a_price_drop() -> None:
+def test_sum_chart_out_of_stock_item_keeps_last_price_no_drop() -> None:
     lamp = item(bound(seen(day_at(3), 100_000), seen(day_at(1), 90_000)))
     chair = item(bound(seen(day_at(3), 900_000), seen(day_at(2), None), seen(day_at(0), 900_000)), item_id=2)
 
     points = sum_chart([lamp, chair], ChartRange.WEEK, NOW)
 
-    assert [point.value_minor for point in points[-4:]] == [1_000_000, None, None, 990_000]
+    assert [point.value_minor for point in points[-4:]] == [1_000_000, 1_000_000, 990_000, 990_000]
+    assert points[-3].label == f"4 окт · 10 000{NBSP}₽ · 1 из 2 — по ближайшей известной цене"
 
 
-def test_sum_chart_uses_one_basket_after_inclusion_changes() -> None:
+def test_sum_chart_removed_or_unchecked_item_leaves_whole_history() -> None:
     lamp = item(bound(seen(day_at(3), 100_000), seen(day_at(1), 90_000)))
     chair = item(bound(seen(day_at(2), 900_000)), item_id=2)
     ignored = item(*chair.bindings, item_id=2, in_total=False)
 
     assert [p.value_minor for p in sum_chart([lamp, chair], ChartRange.WEEK, NOW)[-4:]] == [
-        None, 1_000_000, 990_000, 990_000,
+        1_000_000, 1_000_000, 990_000, 990_000,
     ]
+    # Убранный из итога (или удалённый) стул пропадает из всех дней: в прошлом провала нет.
     assert [p.value_minor for p in sum_chart([lamp, ignored], ChartRange.WEEK, NOW)[-4:]] == [
         100_000, 100_000, 90_000, 90_000,
     ]
+    assert [p.value_minor for p in sum_chart([lamp], ChartRange.WEEK, NOW)[-4:]] == [100_000, 100_000, 90_000, 90_000]
 
 
 def test_sum_chart_skips_watching_purchased_and_disabled_stores() -> None:
@@ -181,13 +195,14 @@ def test_sum_chart_skips_watching_purchased_and_disabled_stores() -> None:
     assert sum_chart([lamp, watched, bought, disabled], ChartRange.WEEK, NOW)[-1].value_minor == 100_000
 
 
-def test_sum_chart_stale_only_day_has_no_value() -> None:
+def test_sum_chart_week_without_checks_keeps_last_sum() -> None:
     stale = item(bound(seen(day_at(9), 100_000)))
 
     points = sum_chart([stale], ChartRange.WEEK, NOW)
 
-    assert points[-1] == ChartPoint(date(2026, 10, 6), None, "6 окт · цена не актуальна", PointStatus.STALE)
-    assert points[0].value_minor == 100_000  # 30 сентября цене было меньше 7 суток
+    assert [p.value_minor for p in points] == [100_000] * 7
+    assert points[0].label == f"30 сен · 1 000{NBSP}₽"  # 30 сентября цене было меньше 7 суток
+    assert points[-1] == ChartPoint(date(2026, 10, 6), 100_000, f"6 окт · 1 000{NBSP}₽ · новых данных нет, последняя известная сумма", PointStatus.OK)
 
 
 def test_sum_chart_counts_stale_when_box_turned_on() -> None:
@@ -225,5 +240,56 @@ def test_stale_boundary_on_chart_matches_seven_days() -> None:
     # Цена снята 29 сентября в 12:00: на конец 5 октября ей 6,5 суток, 6 октября в 12:00 — ровно 7.
     points = store_chart(item(bound(seen(day_at(7), 100_000))), 1, ChartRange.WEEK, NOW)
 
-    assert [p.status for p in points[-2:]] == [PointStatus.OK, PointStatus.STALE]
+    assert [p.label.split(" · ")[1] for p in points[-2:]] == [f"1 000{NBSP}₽", f"цена не актуальна, последняя цена 1 000{NBSP}₽"]
     assert points[0].status is PointStatus.OK
+
+
+
+
+# --- без скачков и дыр: добавление, удаление, пропажа из продажи, дом выключен ---
+
+
+def test_adding_expensive_item_lifts_past_line_instead_of_jump() -> None:
+    lamp = item(bound(seen(day_at(6), 100_000)))
+    monitor = item(bound(seen(day_at(1), 5_000_000)), item_id=2)
+
+    values = [p.value_minor for p in sum_chart([lamp, monitor], ChartRange.WEEK, NOW)]
+
+    assert values == [5_100_000] * 7
+    assert sum_chart([lamp, monitor], ChartRange.WEEK, NOW)[0].label.endswith("1 из 2 — по ближайшей известной цене")
+
+
+def test_item_out_of_stock_until_today_keeps_its_last_price() -> None:
+    cable = item(bound(seen(day_at(6), 190_000), seen(day_at(4), None)))
+    nas = item(bound(seen(day_at(6), 5_000_000), seen(day_at(1), 4_300_000)), item_id=2)
+
+    values = [p.value_minor for p in sum_chart([cable, nas], ChartRange.WEEK, NOW)]
+
+    assert values == [5_190_000, 5_190_000, 5_190_000, 5_190_000, 5_190_000, 4_490_000, 4_490_000]
+
+
+def test_days_without_any_check_continue_line_with_no_data_label() -> None:
+    lamp = item(bound(seen(day_at(6), 100_000), seen(day_at(0), 120_000)))
+
+    points = sum_chart([lamp], ChartRange.WEEK, NOW)
+
+    assert [p.value_minor for p in points] == [100_000] * 6 + [120_000]
+    assert [p.status for p in points] == [PointStatus.OK] * 7
+    assert all(p.value_minor is not None for p in points)
+
+
+def test_item_without_price_in_range_is_not_counted_at_all() -> None:
+    lamp = item(bound(seen(day_at(2), 100_000)))
+    never = item(bound(seen(day_at(2), None)), item_id=2)
+
+    assert [p.value_minor for p in sum_chart([lamp, never], ChartRange.WEEK, NOW)[-3:]] == [100_000] * 3
+
+
+def test_days_before_first_price_of_whole_basket_stay_empty() -> None:
+    lamp = item(bound(seen(day_at(2), 100_000)))
+    chair = item(bound(seen(day_at(1), 50_000)), item_id=2)
+
+    points = sum_chart([lamp, chair], ChartRange.WEEK, NOW)
+
+    assert [p.value_minor for p in points] == [None] * 4 + [150_000] * 3
+    assert points[0].label == "30 сен · нет данных"

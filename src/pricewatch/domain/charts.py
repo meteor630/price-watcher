@@ -6,9 +6,19 @@
 - График магазина — цена за одну штуку по ссылке этого магазина, привязанной
   к товару на конец дня; замена ссылки того же магазина продолжает линию.
   Это история самого магазина, поэтому его выключение точки не прячет.
-- График суммы — «сколько стоил бы нынешний список»: сегодняшние количества
-  и отметки. В корзину сравнения входят товары с ценой хотя бы за один день
-  диапазона. Сумма появляется только за дни, когда цены есть у всей корзины.
+  После первой цены линия не рвётся: день без новой цены (нет в наличии, цена
+  устарела, проверки не было) держит последнюю известную, подпись говорит почему.
+- График суммы — «сколько стоил бы нынешний список»: сегодняшние товары,
+  количества и отметки (решение владельца 28.11.2026):
+  * удалённый или убранный из итога товар не участвует ни в одном дне — его
+    история уходит из графика целиком, провала в день удаления нет;
+  * новый товар до своей первой цены в диапазоне считается по этой первой цене —
+    вся прошлая линия поднимается на его стоимость, скачка в день добавления нет;
+    дни до самой первой цены во всей корзине — «нет данных»: истории задним числом нет;
+  * день, когда у товара нет новой цены (нет в наличии, цена устарела, worker
+    не на связи), берёт его последнюю известную цену — линия идёт ровно;
+  * подпись точки говорит, сколько цен в ней по ближайшей известной или что
+    новых данных за день нет вовсе.
 
 Если ни в одной точке нет значения, график пуст: истории ещё нет.
 """
@@ -55,54 +65,89 @@ def chart_days(chart_range: ChartRange, now: datetime) -> list[tuple[date, datet
     return [(day, now if day == today else day_start(day + timedelta(days=1)) - BEFORE) for day in days]
 
 
-def store_chart(item: TotalItem, store_id: int, chart_range: ChartRange, now: datetime) -> list[ChartPoint]:
-    points = []
-    for day, moment in chart_days(chart_range, now):
-        link = next((b.link for b in item.bindings if b.link.store_id == store_id and b.active_at(moment)), None)
-        points.append(_store_point(day, link, moment, item.stale_after))
-    return _or_empty(points)
-
-
 def sum_chart(items: Sequence[TotalItem], chart_range: ChartRange, now: datetime) -> list[ChartPoint]:
     days = chart_days(chart_range, now)
     sums = [0] * len(days)
-    known = [0] * len(days)
-    stale = [False] * len(days)
+    real = [0] * len(days)
+    filled = [0] * len(days)
     basket_size = 0
+    start = len(days)
     for item in items:
         if item.state is not ItemState.ACTIVE or not item.in_total:
             continue
-        prices = [item_price_at(item, moment) for _, moment in days]
-        units = [counted_unit_price(item, price) for price in prices]
-        if all(unit is None for unit in units):
+        fresh, known = zip(*(_prices_for_chart(item, moment) for _, moment in days), strict=True)
+        values = _filled(list(known))
+        if values is None:
             continue
         basket_size += 1
-        for index, unit in enumerate(units):
-            if unit is not None:
-                sums[index] += unit * item.quantity
-                known[index] += 1
-            elif prices[index].status is PriceStatus.STALE:
-                stale[index] = True
+        start = min(start, next(index for index, value in enumerate(known) if value is not None))
+        for index, value in enumerate(values):
+            sums[index] += value * item.quantity
+            if fresh[index]:
+                real[index] += 1
+            else:
+                filled[index] += 1
+    if not basket_size:
+        return []
+    # До самой первой цены в корзине истории нет: линия не рисуется задним числом.
+    return [_sum_point(day, sums[index], real[index], filled[index]) if index >= start else _no_data(day) for index, (day, _) in enumerate(days)]
 
-    points = []
-    for index, (day, _) in enumerate(days):
-        if basket_size and known[index] == basket_size:
-            value = sums[index]
-            points.append(ChartPoint(day, value, f"{date_label(day)} · {format_rub(value)}", PointStatus.OK))
-        elif stale[index]:
-            points.append(ChartPoint(day, None, f"{date_label(day)} · цена не актуальна", PointStatus.STALE))
-        else:
-            points.append(_no_data(day))
+
+def _prices_for_chart(item: TotalItem, moment: datetime) -> tuple[bool, int | None]:
+    """Есть ли у товара на момент свежая цена по правилам итога и какая цена идёт в график: свежая или,
+    если цена устарела (проверок давно не было), последняя известная. Нет ни той ни другой — None."""
+    price = item_price_at(item, moment)
+    if price.status is PriceStatus.STALE:
+        return False, price.price_minor
+    unit = counted_unit_price(item, price)
+    return unit is not None, unit
+
+
+def _filled(units: list[int | None]) -> list[int] | None:
+    """До первой цены — первая цена, после — последняя известная; цен в диапазоне нет вовсе — None."""
+    first = next((unit for unit in units if unit is not None), None)
+    if first is None:
+        return None
+    values = []
+    last = first
+    for unit in units:
+        if unit is not None:
+            last = unit
+        values.append(last)
+    return values
+
+
+def _sum_point(day: date, value: int, real: int, filled: int) -> ChartPoint:
+    label = f"{date_label(day)} · {format_rub(value)}"
+    if filled and not real:
+        label += " · новых данных нет, последняя известная сумма"
+    elif filled:
+        label += f" · {filled} из {real + filled} — по ближайшей известной цене"
+    return ChartPoint(day, value, label, PointStatus.OK)
+
+
+def store_chart(item: TotalItem, store_id: int, chart_range: ChartRange, now: datetime) -> list[ChartPoint]:
+    points: list[ChartPoint] = []
+    last: int | None = None
+    for day, moment in chart_days(chart_range, now):
+        link = next((b.link for b in item.bindings if b.link.store_id == store_id and b.active_at(moment)), None)
+        point = _store_point(day, link, moment, item.stale_after, last)
+        last = point.value_minor if link is not None else None
+        points.append(point)
     return _or_empty(points)
 
 
-def _store_point(day: date, link: LinkInput | None, moment: datetime, stale_after: timedelta) -> ChartPoint:
+def _store_point(day: date, link: LinkInput | None, moment: datetime, stale_after: timedelta, last: int | None) -> ChartPoint:
+    """Точка магазина; `last` — значение прошлого дня этой линии: день без новой цены держит его с причиной в подписи."""
     if link is None:
         return _no_data(day)
     # История магазина видна и после его выключения: считаем цену как у включённого.
     price = link_price(LinkInput(link.link_id, link.store_id, True, link.observations), moment, stale_after)
     if price.participates and price.price_minor is not None:
         return ChartPoint(day, price.price_minor, f"{date_label(day)} · {format_rub(price.price_minor)}", PointStatus.OK)
+    reason = {PriceStatus.STALE: "цена не актуальна", PriceStatus.OUT_OF_STOCK: "нет в наличии"}.get(price.status, "новых данных нет")
+    if last is not None:
+        return ChartPoint(day, last, f"{date_label(day)} · {reason}, последняя цена {format_rub(last)}", PointStatus.OK)
     if price.status is PriceStatus.STALE:
         return ChartPoint(day, None, f"{date_label(day)} · цена не актуальна", PointStatus.STALE)
     if price.status is PriceStatus.OUT_OF_STOCK:
