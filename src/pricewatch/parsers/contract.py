@@ -37,6 +37,8 @@ class ParsedProduct:
     # Название сайта для автоматически созданного магазина (og:site_name).
     site_name: str | None = None
     notes: tuple[str, ...] = ()
+    # Адрес карточки, если проверяли короткую ссылку магазина: сервер заменит им короткую ссылку.
+    card_url: str | None = None
 
     def __post_init__(self) -> None:
         for value in (self.price_minor, self.card_price_minor):

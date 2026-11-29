@@ -24,6 +24,7 @@ from pricewatch.application.ports import (
     LinkTarget,
     NewObservation,
     PendingObservation,
+    RunFailure,
     RunInfo,
     RunProgress,
     StorePause,
@@ -218,6 +219,19 @@ class SqlTrackedLinkRepository:
 
     def set_baseline_title(self, tracked_link_id: int, title: str) -> None:
         self.connection.execute(update(tracked_links).where(tracked_links.c.id == tracked_link_id).values(baseline_title=title))
+
+    def address(self, tracked_link_id: int) -> str:
+        return self.connection.execute(select(tracked_links.c.normalized_url).where(tracked_links.c.id == tracked_link_id)).scalar_one()
+
+    def replace_address(self, tracked_link_id: int, normalized_url: str) -> bool:
+        other = tracked_links.alias("other")
+        taken = exists(
+            select(other.c.id).where(other.c.normalized_url == normalized_url, other.c.region_code == tracked_links.c.region_code, other.c.id != tracked_links.c.id)
+        )
+        updated = self.connection.execute(
+            update(tracked_links).where(tracked_links.c.id == tracked_link_id, ~taken).values(normalized_url=normalized_url)
+        )
+        return updated.rowcount == 1
 
     def set_image_if_missing(self, tracked_link_id: int, image_path: str) -> bool:
         updated = self.connection.execute(
@@ -518,6 +532,22 @@ class SqlQueueRepository:
             _progress().where(parse_runs.c.kind.in_(("scheduled", "manual")), parse_runs.c.status.in_(ACTIVE_RUN_STATUSES))
         ).one_or_none()
         return None if row is None else RunProgress(*row)
+
+    def run_failures(self, run_id: int, user_id: int) -> list[RunFailure]:
+        rows = self.connection.execute(
+            select(items.c.id, items.c.name, tracked_links.c.store_id, check_tasks.c.error_code)
+            .select_from(
+                check_tasks.join(tracked_links, tracked_links.c.id == check_tasks.c.tracked_link_id)
+                .join(item_links, item_links.c.tracked_link_id == tracked_links.c.id)
+                .join(items, items.c.id == item_links.c.item_id)
+            )
+            .where(
+                check_tasks.c.run_id == run_id, check_tasks.c.status == "failed", check_tasks.c.error_code.is_not(None),
+                item_links.c.valid_to.is_(None), items.c.user_id == user_id, items.c.deleted_at.is_(None),
+            )
+            .order_by(items.c.name, items.c.id, tracked_links.c.store_id)
+        )
+        return [RunFailure(row.id, row.name, row.store_id, row.error_code) for row in rows]
 
     def latest_run(self) -> RunInfo | None:
         row = self.connection.execute(

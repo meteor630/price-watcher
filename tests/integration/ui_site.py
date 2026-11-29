@@ -79,7 +79,8 @@ def seed(engine: Engine) -> Seeded:
 
         states = world.category(admin, "Состояния интерфейса")
         long_item = world.item(admin, states, LONG_ITEM, full_name=LONG_ITEM + " — полное название из карточки магазина")
-        world.history(world.link(admin, long_item, shop), [64_990_00, 62_490_00, 59_990_00])
+        long_link = world.link(admin, long_item, shop)
+        world.history(long_link, [64_990_00, 62_490_00, 59_990_00])
         huge = world.item(admin, states, "Холодильник огромный", quantity=999)
         world.history(world.link(admin, huge, other), [9_999_999_00, 9_899_999_00])
         out = world.link(admin, world.item(admin, states, "Нет в наличии"), shop)
@@ -130,6 +131,8 @@ def seed(engine: Engine) -> Seeded:
         shared = world.link(user, world.item(user, home, "Чайник Анны"), shop, title="Чайник электрический")
         world.history(shared, [2_990_00, 2_890_00], start_days=6)
         world.seen(shared, now - timedelta(hours=2), 289_00, confirmation="pending", title="Чехол для чайника")
+        # Последняя плановая проверка с ошибками: итог плитками в блоке «Проверка цен» и панель «не удалось проверить».
+        world.failed_run([(long_link, "LAYOUT_CHANGED"), (stale, "TIMEOUT")], total=58)
 
         pages = {
             "home": "/web/",
@@ -218,6 +221,16 @@ class _World:
             "VALUES (:l, :k, :t, :s, :p, :a, CASE WHEN :s = 'ok' THEN :ti END, 'spb', :c, CASE WHEN :s = 'ok' THEN 'site_data' END) RETURNING id",
             l=link, k=task, t=at, s=status, p=price, a=availability, ti=title, c=confirmation,
         )
+
+    def failed_run(self, failures: list[tuple[int, str]], total: int) -> None:
+        run = self.one(
+            "INSERT INTO parse_runs (kind, slot_key, status, total, done, failed, created_at, started_at, finished_at) "
+            "VALUES ('scheduled', :k, 'finished', :n, :d, :f, :s, :s, :t) RETURNING id",
+            k=uuid.uuid4().hex, n=total, d=total - len(failures), f=len(failures), s=self.now - timedelta(minutes=2), t=self.now - timedelta(minutes=1),
+        )
+        for link, code in failures:
+            self.one("INSERT INTO check_tasks (run_id, tracked_link_id, status, error_code, finished_at, created_at) VALUES (:r, :l, 'failed', :c, :t, :t) RETURNING id",
+                     r=run, l=link, c=code, t=self.now - timedelta(minutes=1))
 
     def history(self, link: int, prices: list[int], start_days: int = 25) -> None:
         for index, price in enumerate(prices):

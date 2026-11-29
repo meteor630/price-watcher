@@ -16,6 +16,10 @@
 - Фото: в задании отмечено, что у ссылки его ещё нет; worker присылает перекодированный файл по своему
   действующему заданию, сервер проверяет его ещё раз и записывает путь, если фото у ссылки всё ещё нет.
 - Подтверждённая цена снимает у товаров этой ссылки режим «устаревшая цена в итоге».
+- Короткая ссылка магазина (Ozon «Поделиться»): сервер перейти по ней не может, worker присылает с удачным результатом
+  адрес карточки (`card_url`), и сервер ставит его вместо короткой ссылки — дальше она проверяется как обычная (пачкой).
+  Только если сохранённая ссылка короткая, адрес приводится справочником магазинов к карточке того же магазина и не
+  занят другой ссылкой; иначе адрес не меняется.
 - Блокировка (403/429) или капча ставят магазин на паузу по ступеням (domain.store_pause). Пока ступени
   не исчерпаны, задание ждёт в очереди, в историю ничего не пишется. Исчерпаны — магазин отдыхает до
   следующего планового запуска, задание и все ждущие задания магазина закрываются этой ошибкой,
@@ -25,7 +29,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from pricewatch.application.ports import AuditEvent, ClaimedTask, ImageStore, LeasedTask, NewObservation, UnitOfWork
+from pricewatch.application.ports import AuditEvent, ClaimedTask, ImageStore, LeasedTask, LinkResolver, NewObservation, UnitOfWork
 from pricewatch.application.price_view import review_thresholds
 from pricewatch.application.runs import configured_times
 from pricewatch.domain.accounts import FAILURE_WINDOW, retry_after_seconds
@@ -46,6 +50,7 @@ DOMAIN_REFUSED_KIND = "worker_domain_refused"
 WORKER_FAILURES_PER_IP = 20
 TITLE_MAX = 500
 SITE_NAME_MAX = 100
+CARD_URL_MAX = 2048
 DURATION_MAX_MS = 10 * 60 * 1000
 # 10 млрд ₽ — как предел цены покупки: заведомо помещается в bigint.
 PRICE_MAX = 10**12
@@ -74,6 +79,7 @@ class WorkerResult:
     site_name: str | None = None
     fetch_method: str | None = None
     duration_ms: int | None = None
+    card_url: str | None = None
 
 
 def create_worker(uow: UnitOfWork, key: bytes, name: str, now: datetime) -> str:
@@ -150,7 +156,10 @@ def attach_image(uow: UnitOfWork, images: ImageStore, worker_id: int, task_id: i
         uow.commit()
 
 
-def submit_result(uow: UnitOfWork, worker_id: int, task_id: int, result: WorkerResult, now: datetime) -> None:
+def submit_result(
+    uow: UnitOfWork, worker_id: int, task_id: int, result: WorkerResult, now: datetime, links: LinkResolver | None = None
+) -> None:
+    """`links` — справочник магазинов для замены короткой ссылки адресом карточки; без него адрес не меняется."""
     checked = _validated(result)
     with uow:
         if uow.observations.exists_for_task(task_id):
@@ -171,6 +180,8 @@ def submit_result(uow: UnitOfWork, worker_id: int, task_id: int, result: WorkerR
         if checked.status == "ok":
             confirmation = _review(uow, task.tracked_link_id, checked, review_thresholds(uow), now)
             uow.stores.learn(task.store_id, checked.fetch_method, checked.site_name)
+            if checked.card_url is not None and links is not None:
+                _replace_short_link(uow, links, task.tracked_link_id, checked.card_url)
             if confirmation is Confirmation.CONFIRMED:
                 # Цена снова актуальна: особый режим «устаревшая цена в итоге» снимается (раздел 6).
                 uow.item_links.clear_include_stale(task.tracked_link_id)
@@ -190,6 +201,19 @@ def submit_result(uow: UnitOfWork, worker_id: int, task_id: int, result: WorkerR
             failed = checked.status != "ok"
             uow.queue.finish(task, failed, checked.status if failed else None, checked.duration_ms, now)
         uow.commit()
+
+
+def _replace_short_link(uow: UnitOfWork, links: LinkResolver, tracked_link_id: int, card_url: str) -> None:
+    current = links.resolve(uow.tracked_links.address(tracked_link_id))
+    if not current.short:
+        return
+    try:
+        card = links.resolve(card_url)
+    except PriceWatcherError:
+        return  # адрес не по правилам магазина: короткая ссылка остаётся и проверяется как есть
+    if card.short or card.store_host != current.store_host or card.parser_key != current.parser_key:
+        return
+    uow.tracked_links.replace_address(tracked_link_id, card.normalized_url)
 
 
 def _pause_store(uow: UnitOfWork, task: LeasedTask, reason: ErrorCode, now: datetime) -> bool:
@@ -262,9 +286,11 @@ def _validated(result: WorkerResult) -> WorkerResult:
             raise _invalid("source")
     elif result.price_minor is not None or result.card_price_minor is not None or result.source is not None:
         raise _invalid("price_minor")  # сбой не несёт цены
+    if result.card_url is not None and (result.status != "ok" or not result.card_url.startswith("https://") or len(result.card_url) > CARD_URL_MAX):
+        raise _invalid("card_url")
     return WorkerResult(
         result.status, result.price_minor, result.card_price_minor, result.availability, title, result.source,
-        site_name, result.fetch_method, result.duration_ms,
+        site_name, result.fetch_method, result.duration_ms, result.card_url,
     )
 
 

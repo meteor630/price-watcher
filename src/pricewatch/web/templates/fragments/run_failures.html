@@ -1,0 +1,21 @@
+{# Список «Ошибки проверки» в выдвижной панели главной: товары пользователя, которые последняя проверка не смогла проверить. #}
+{% from "_macros.html" import store_label %}
+<div class="drawer__head">
+  <h3 class="drawer__title">Ошибки последней проверки</h3>
+  <button class="btn btn--ghost btn--small" type="button" data-drawer-close>Свернуть</button>
+</div>
+{% if not failures %}
+<p class="drawer__empty">В последней проверке ошибок не было.</p>
+{% else %}
+<ul class="changes" data-run-failures>
+  {% for failure in failures %}
+  <li class="change-row failure-row" data-error-code="{{ failure.code }}">
+    <div class="change-row__main">
+      <p class="change-row__name"><a class="failure-row__link" href="/web/items/{{ failure.item_id }}">{{ failure.name }}</a></p>
+      <p class="change-row__meta">{{ store_label(failure.store.color_token, failure.store.name) }}</p>
+    </div>
+    <p class="failure-row__reason">{{ failure.reason }}</p>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}

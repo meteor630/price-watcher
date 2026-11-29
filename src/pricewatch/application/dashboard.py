@@ -8,6 +8,8 @@
   (цена за штуку учтена в обоих моментах); товары, которых нет в наличии.
 - Списки панелей сортируются по величине изменения в процентах, затем по рублям и номеру товара.
 - Проверка: последний плановый или ручной запуск; запустить и остановить может только администратор.
+- Ошибки последней проверки: ссылки товаров пользователя, проверка которых в последнем запуске закончилась
+  ошибкой, — товар, магазин и понятная причина. Каждый видит только свои товары.
 """
 
 from collections.abc import Sequence
@@ -15,14 +17,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 
-from pricewatch.application.ports import StoreInfo, UnitOfWork
+from pricewatch.application.ports import RunFailure, StoreInfo, UnitOfWork
 from pricewatch.application.price_view import PricedRow, StoreView, load, price_text, store_view
 from pricewatch.application.reviews import cards_in
 from pricewatch.application.worker_protocol import LEASE
 from pricewatch.domain.accounts import User
 from pricewatch.domain.charts import ChartPoint, ChartRange, chart_days, sum_chart
 from pricewatch.domain.days import Period, day_start, moscow_date
-from pricewatch.domain.errors import ErrorCode, PriceWatcherError
+from pricewatch.domain.errors import SAFE_MESSAGES, ErrorCode, PriceWatcherError
 from pricewatch.domain.money import Change, Direction, format_rub, percent_tenths
 from pricewatch.domain.pricing import PriceStatus
 from pricewatch.domain.totals import in_total_shown, total, total_change
@@ -100,6 +102,8 @@ class Dashboard:
     categories_order_version: int
     panels: Panels
     run: RunView
+    # Ошибки последней проверки по товарам этого пользователя (список — run_failures).
+    run_failures: int
     # Сколько карточек «Требует решения» у пользователя (каждый решает за свои товары).
     reviews_pending: int
 
@@ -117,6 +121,15 @@ class ItemChangeView:
 
 
 @dataclass(frozen=True, slots=True)
+class RunFailureView:
+    item_id: int
+    name: str
+    store: StoreView
+    code: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class PanelPage:
     items: list[ItemChangeView]
     next_offset: int | None
@@ -128,6 +141,7 @@ def dashboard(uow: UnitOfWork, user: User, period: Period, now: datetime) -> Das
         order_version = uow.categories.order_version(user.id)
         rows, stores = _rows(uow, user.id, period, now)
         run = _run_view(uow, user, now)
+        failures = len(_failures(uow, user, run))
         reviews = len(cards_in(uow, user, now))
     totals = [row.total_item for row in rows]
     cards = []
@@ -160,8 +174,30 @@ def dashboard(uow: UnitOfWork, user: User, period: Period, now: datetime) -> Das
         categories_order_version=order_version,
         panels=Panels(*(len(_panel_rows(rows, panel)) for panel in Panel)),
         run=run,
+        run_failures=failures,
         reviews_pending=reviews,
     )
+
+
+def run_failures(uow: UnitOfWork, user: User, now: datetime) -> list[RunFailureView]:
+    """Ошибки последней проверки по товарам пользователя: товар, магазин, причина простыми словами."""
+    with uow:
+        failures = _failures(uow, user, _run_view(uow, user, now))
+        stores = uow.price_data.stores(sorted({failure.store_id for failure in failures}))
+    return [
+        RunFailureView(
+            failure.item_id, failure.item_name,
+            StoreView(failure.store_id, stores[failure.store_id].name, stores[failure.store_id].color_token),
+            failure.error_code, SAFE_MESSAGES[ErrorCode(failure.error_code)],
+        )
+        for failure in failures
+    ]
+
+
+def _failures(uow: UnitOfWork, user: User, run: "RunView") -> list[RunFailure]:
+    if run.run_id is None or not run.failed:
+        return []
+    return uow.queue.run_failures(run.run_id, user.id)
 
 
 def dashboard_chart(uow: UnitOfWork, user: User, chart_range: ChartRange, now: datetime) -> list[ChartPoint]:

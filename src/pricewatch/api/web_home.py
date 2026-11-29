@@ -2,7 +2,8 @@
 
 Смена периода — тот же адрес с `?period=…`: без JS это обычный переход, с htmx заменяются только цифры
 и карточки, переключатель остаётся на месте и двигается плавно. Список панели приходит фрагментом
-страницами по 20; «Показать ещё» дописывает следующую страницу.
+страницами по 20; «Показать ещё» дописывает следующую страницу. Пятая панель «Не удалось проверить» (есть, только если
+последняя проверка не смогла проверить что-то из товаров пользователя) открывает список ошибок: товар, магазин, причина.
 """
 
 from typing import Annotated
@@ -12,7 +13,7 @@ from starlette.responses import HTMLResponse
 
 from pricewatch.api.context import get_context
 from pricewatch.api.web_auth import web_user
-from pricewatch.application.dashboard import Panel, dashboard, panel_items
+from pricewatch.application.dashboard import Panel, dashboard, panel_items, run_failures
 from pricewatch.application.reviews import review_cards
 from pricewatch.application.web_auth import SessionUser
 from pricewatch.domain.days import Period
@@ -51,6 +52,13 @@ def home_html(
         "home.html", session_user=session, board=board, header_run=board.run, panels=PANEL_TITLES, reviews=reviews,
         flash_message=flash, toast=toast, undo_token=undo_token,
     )
+
+
+@router.get("/web/dashboard/errors")
+def failures_fragment(request: Request, session: SessionUser = Depends(web_user)) -> HTMLResponse:
+    context = get_context(request)
+    failures = run_failures(context.unit_of_work(), session.user, context.clock())
+    return HTMLResponse(render("fragments/run_failures.html", failures=failures))
 
 
 @router.get("/web/dashboard/items")

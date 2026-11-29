@@ -45,6 +45,12 @@ def moscow_moment(moment: datetime) -> str:
     return f"{local:%d.%m} в {local:%H:%M}"
 
 
+def moscow_day_time(moment: datetime) -> str:
+    """«29 ноября, 07:46» по Москве."""
+    local = moment.astimezone(MOSCOW)
+    return f"{local.day} {MONTHS_GENITIVE[local.month - 1]}, {local:%H:%M}"
+
+
 REVIEW_KIND_LABELS = {"price_jump": "Скачок цены", "title_changed": "Название изменилось"}
 
 # Проверка ещё идёт: статус в шапке и блок запуска опрашивают сервер, пока она не закончится.

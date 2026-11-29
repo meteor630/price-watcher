@@ -13,6 +13,8 @@ CATALOG = LinkCatalog()
     [
         ("https://m.avito.ru/moskva/tovary_dlya_kompyutera/klaviatura_3518455623?context=x", "https://www.avito.ru/moskva/tovary_dlya_kompyutera/klaviatura_3518455623", "avito"),
         ("https://www.ozon.ru/search/?text=x&product_id=3208684872", "https://www.ozon.ru/product/3208684872/", "ozon"),
+        # Кнопка «Поделиться» в приложении Ozon (баг 29.11.2026: такую ссылку сайт отклонял как «не похожую на товар»).
+        ("https://ozon.ru/t/AYSPuP6", "https://ozon.ru/t/AYSPuP6", "ozon"),
         ("https://market.yandex.ru/card/hagibis/5765014011?nid=1&cpc=x", "https://market.yandex.ru/card/hagibis/5765014011", "yandex_market"),
         ("https://wildberries.ru/catalog/1136432918/detail.aspx?targetUrl=GP", "https://www.wildberries.ru/catalog/1136432918/detail.aspx", "wildberries"),
         ("https://www.regard.ru/product/718588/processor-amd?x=1", "https://www.regard.ru/product/718588/processor-amd", "regard"),
@@ -36,6 +38,12 @@ def test_unknown_site_goes_to_universal_parser() -> None:
     assert CATALOG.resolve("https://www.onlinetrade.ru/catalogue/x-123.html?utm_source=a") == StoreLink(
         "https://www.onlinetrade.ru/catalogue/x-123.html", "onlinetrade.ru", "universal", "onlinetrade.ru", False, HTTP_DELAY_MS, True
     )
+
+
+def test_short_link_is_marked_for_first_check() -> None:
+    assert CATALOG.resolve("https://ozon.ru/t/AYSPuP6").short is True
+    assert CATALOG.resolve("https://www.ozon.ru/product/3208684872/").short is False
+    assert CATALOG.resolve("https://shop.example/t/AYSPuP6").short is False
 
 
 @pytest.mark.parametrize("raw", ["https://ozon.ru.evil.example/product/1/", "https://notozon.ru/product/3208684872/"])

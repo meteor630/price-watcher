@@ -14,7 +14,7 @@ from starlette.responses import HTMLResponse
 
 from pricewatch.api.context import get_context
 from pricewatch.api.web_auth import web_user
-from pricewatch.application.dashboard import run_status
+from pricewatch.application.dashboard import run_failures, run_status
 from pricewatch.application.runs import start_manual_run, stop_run
 from pricewatch.application.web_auth import SessionUser
 from pricewatch.domain.errors import SAFE_MESSAGES, ErrorCode, PriceWatcherError
@@ -60,7 +60,8 @@ async def stop(request: Request, run_id: EntityId, session: SessionUser = Depend
 def _panel(request: Request, session: SessionUser, message: str | None) -> str:
     context = get_context(request)
     run = run_status(context.unit_of_work(), session.user, context.clock())
-    return render("fragments/run_panel.html", run=run, message=message) + render("fragments/run_status.html", run=run, oob=True)
+    failures = len(run_failures(context.unit_of_work(), session.user, context.clock())) if run.failed else 0
+    return render("fragments/run_panel.html", run=run, message=message, run_failures=failures) + render("fragments/run_status.html", run=run, oob=True)
 
 
 def _require_admin(session: SessionUser) -> None:

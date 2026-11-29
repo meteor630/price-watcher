@@ -14,7 +14,7 @@
   </div>
   {{ period_switch("/web/", board.period) }}
 </section>
-{% if session_user.user.is_admin %}{% set run = board.run %}{% include "fragments/run_panel.html" %}{% endif %}
+{% if session_user.user.is_admin %}{% set run = board.run %}{% set run_failures = board.run_failures %}{% include "fragments/run_panel.html" %}{% endif %}
 
 <div id="page-rest">
   {% if reviews %}{% set period = board.period %}{% include "fragments/review_cards.html" %}{% endif %}
@@ -83,6 +83,13 @@
         <span class="stat__label">{{ title }}</span>
       </button>
       {% endfor %}
+      {% if board.run_failures %}
+      <button class="stat stat--errors" id="run-errors" type="button" aria-expanded="false" aria-controls="panel-drawer" data-panel="errors"
+              hx-get="/web/dashboard/errors" hx-target="#panel-drawer-body" hx-swap="innerHTML">
+        <b class="stat__value num">{{ board.run_failures }}</b>
+        <span class="stat__label">Не удалось проверить</span>
+      </button>
+      {% endif %}
     </div>
     <div id="panel-drawer" class="drawer" data-drawer>
       <div class="drawer__inner"><div id="panel-drawer-body" class="drawer__body" aria-live="polite"></div></div>

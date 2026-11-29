@@ -1,6 +1,7 @@
 """Проверка цен на сайте: блок запуска только у администратора, запуск и остановка, второй запуск, опрос статуса, CSRF."""
 
 import uuid
+from datetime import timedelta
 from collections.abc import Iterator
 
 import pytest
@@ -87,5 +88,56 @@ def test_user_cannot_start_and_csrf_is_required(client: TestClient, engine: Engi
 
 def test_status_needs_session(client: TestClient) -> None:
     response = client.get("/web/runs/status", follow_redirects=False)
+
+    assert response.status_code == 303 and response.headers["location"] == "/web/login"
+
+
+# --- итог последней проверки и список ошибок ---
+
+
+def finished_run_with_failures(engine: Engine, owner: str, stranger: str) -> None:
+    """Последний плановый запуск закончен: у владельца одна ссылка с ошибкой TIMEOUT, у другого пользователя — BLOCKED."""
+    run = sql(engine, "INSERT INTO parse_runs (kind, slot_key, status, total, done, failed, created_at, started_at, finished_at) "
+                      "VALUES ('scheduled', :k, 'finished', 3, 1, 2, :s, :s, :t) RETURNING id", k=uuid.uuid4().hex, s=NOW - timedelta(minutes=2), t=NOW)
+    for login, code in ((owner, "TIMEOUT"), (stranger, "BLOCKED")):
+        link = sql(engine, "SELECT l.tracked_link_id FROM item_links l JOIN users u ON u.id = l.user_id WHERE u.login = :l ORDER BY l.id LIMIT 1", l=login)
+        sql(engine, "INSERT INTO check_tasks (run_id, tracked_link_id, status, error_code, finished_at, created_at) "
+                    "VALUES (:r, :l, 'failed', :c, :t, :t) RETURNING id", r=run, l=link, c=code, t=NOW)
+
+
+def test_finished_run_shows_facts_and_errors_panel_lists_own_items_with_reason(client: TestClient, engine: Engine) -> None:
+    owner, stranger = admin(engine), account_with_list(engine, items=1)
+    sql(engine, "UPDATE items SET name = 'Чужой секретный товар' WHERE user_id = (SELECT id FROM users WHERE login = :l) RETURNING id", l=stranger)
+    finished_run_with_failures(engine, owner, stranger)
+    sign_in(client, owner)
+
+    home = client.get("/web/").text
+    errors = client.get("/web/dashboard/errors").text
+
+    assert "Последняя проверка" in home and "6 октября, 15:00" in home
+    assert 'run-summary__fact run-summary__fact--bad' in home and "Заняла" in home and "2 мин" in home
+    assert 'id="run-errors"' in home and "Не удалось проверить" in home and 'href="/web/#run-errors"' in home
+    assert "Магазин не ответил вовремя. Проверка повторится позже." in errors
+    assert errors.count('data-error-code="TIMEOUT"') == 1 and "BLOCKED" not in errors
+    assert "Чужой секретный товар" not in errors  # чужие товары не видны даже администратору
+    assert "&lt;" in errors  # название товара экранировано
+    no_inline_code(home)
+    no_inline_code(errors)
+
+
+def test_without_own_errors_there_is_no_errors_panel(client: TestClient, engine: Engine) -> None:
+    owner, stranger = admin(engine), account_with_list(engine, items=1)
+    finished_run_with_failures(engine, stranger, stranger)
+    sign_in(client, owner)
+
+    home = client.get("/web/").text
+
+    assert 'id="run-errors"' not in home
+    assert "Ошибки — в ссылках товаров других пользователей." in home
+    assert "В последней проверке ошибок не было." in client.get("/web/dashboard/errors").text
+
+
+def test_errors_list_needs_session(client: TestClient) -> None:
+    response = client.get("/web/dashboard/errors", follow_redirects=False)
 
     assert response.status_code == 303 and response.headers["location"] == "/web/login"

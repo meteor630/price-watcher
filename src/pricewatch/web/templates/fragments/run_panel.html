@@ -28,11 +28,32 @@
   {% if run.status == "worker_offline" %}
   <p class="alert alert--warn">Worker не на связи больше 2 минут — задания ждут. Проверьте компьютер, на котором он запущен.</p>
   {% endif %}
+  {% elif run.status == "finished" and run.finished_at %}
+  {# Итог последней проверки — отдельными показателями; какие именно ошибки — панель «Ошибки проверки» внизу главной. #}
+  <p class="run-summary__when"><span class="run-summary__label">Последняя проверка</span> <span class="num">{{ moscow_day_time(run.finished_at) }}</span></p>
+  <dl class="run-summary">
+    <div class="run-summary__fact">
+      <dt>Проверено</dt>
+      <dd class="num">{{ run.done }}<span class="run-summary__of"> из {{ run.total }}</span></dd>
+    </div>
+    <div class="run-summary__fact{% if run.failed %} run-summary__fact--bad{% endif %}">
+      <dt>Ошибки</dt>
+      <dd class="num">{{ run.failed }}</dd>
+    </div>
+    {% if run.elapsed is not none %}
+    <div class="run-summary__fact">
+      <dt>Заняла</dt>
+      <dd class="num">{{ duration_text(run.elapsed) }}</dd>
+    </div>
+    {% endif %}
+  </dl>
+  {% if run_failures is defined and run_failures %}
+  <p class="run-summary__hint"><a href="/web/#run-errors">Какие товары и почему — в панели «Не удалось проверить» ниже</a></p>
+  {% elif run.failed %}
+  <p class="run-summary__hint">Ошибки — в ссылках товаров других пользователей.</p>
+  {% endif %}
   {% else %}
-  <p class="run-panel__line">
-    {% if run.status == "finished" and run.finished_at %}Последняя проверка {{ moscow_moment(run.finished_at) }}: проверено {{ run.done }} из {{ run.total }}{% if run.failed %}, ошибок {{ run.failed }}{% endif %}{% if run.elapsed is not none %}, заняла {{ duration_text(run.elapsed) }}{% endif %}.
-    {% else %}Последняя проверка не удалась.{% endif %}
-  </p>
+  <p class="run-panel__line">Последняя проверка не удалась.</p>
   {% endif %}
   {% if message is defined and message %}<p class="alert alert--error" role="alert" data-error-code="RUN_IN_PROGRESS">{{ message }}</p>{% endif %}
 </section>

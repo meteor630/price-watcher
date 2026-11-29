@@ -9,7 +9,9 @@
 Закончившийся товар Ozon перенаправляет на страницу поиска с виджетом `webOutOfStock` (06.10.2026):
 там миниатюра, последняя цена серым и название товара. Название и фото берутся из виджета,
 а не из страницы поиска (её заголовок — поисковый запрос, фото — логотип Ozon); цена — пустая.
-Ссылка из поиска или каталога с `product_id` ведёт на карточку этого товара.
+Ссылка из поиска или каталога с `product_id` ведёт на карточку этого товара. Короткая ссылка кнопки «Поделиться»
+(`ozon.ru/t/<код>`) сохраняется как есть: сервер перейти по ней не может (Ozon отвечает адресам дата-центров 403,
+29.11.2026), а браузер worker дома переходит по ней на карточку при каждой проверке; в пачку такая ссылка не входит.
 
 Пачка (часть А, срез А6; подход «браузер — за cookies, дальше JSON» — у github.com/prog-time/grex, лицензии нет,
 код не брался; похожий запрос к composer-api — github.com/Vladimir-Human/ru-marketplace-mcp, MIT): браузер открывает
@@ -24,6 +26,7 @@
 
 import html as html_entities
 import json
+from dataclasses import replace
 import re
 import threading
 from collections.abc import Callable
@@ -40,6 +43,7 @@ KEY = "ozon"
 # Артикул — последнее число адреса карточки: в названии тоже бывают числа («krivizna-1800r», «kabel-2000»).
 PRODUCT_PATH = re.compile(r"^/product/(?:[a-z0-9-]*-)?(\d{4,15})(?=/|\?|$)")
 PRODUCT_ID_PARAM = re.compile(r"[?&]product_id=(\d{4,15})(?:&|$)")
+SHORT_PATH = re.compile(r"^/t/([A-Za-z0-9_-]{4,32})/?(?:\?|$)")
 OUT_OF_STOCK_WIDGET = 'data-widget="webOutOfStock"'
 IMG_SRC = re.compile(r'<img[^>]+src="(https://[^"]+)"')
 REGION_CITIES = {"spb": "Санкт-Петербург"}
@@ -80,7 +84,11 @@ class OzonParser:
         if page_city != city:
             raise PriceWatcherError(ErrorCode.REGION_MISMATCH, {"city": page_city})
         on_card = "/product/" in page.final_url.split("?", 1)[0]
-        return product_from_page(page.html, region_code, on_card=on_card)
+        product = product_from_page(page.html, region_code, on_card=on_card)
+        if on_card and is_short(canonical_url(url)):
+            # Браузер перешёл по короткой ссылке на карточку: её адрес сервер поставит вместо короткой ссылки.
+            return replace(product, card_url=canonical_url(normalize_url(page.final_url)).url)
+        return product
 
     def parse_batch(self, urls: list[NormalizedUrl], region_code: str) -> list[ParsedProduct | PriceWatcherError | None]:
         """Пачка: одна карточка в браузере, остальные — JSON страницы. None — проверить обычным путём.
@@ -98,9 +106,13 @@ class OzonParser:
             page_city = selected_city(opened.page.html)
             if page_city != city:
                 raise PriceWatcherError(ErrorCode.REGION_MISMATCH, {"city": page_city})
+            asked = False
             for index, page in enumerate(pages):
-                if index:
+                if is_short(page):
+                    continue  # артикула в короткой ссылке нет: её проверит браузер по одной
+                if asked:
                     self._wait(JSON_PAUSE_S)
+                asked = True
                 reply = _page_json(opened, page)
                 if reply is REFUSED_REPLY:
                     break  # защита заметила: остальные — обычным путём, Runner остановит пачку при отказе
@@ -117,7 +129,15 @@ def canonical_url(url: NormalizedUrl) -> NormalizedUrl:
     by_id = PRODUCT_ID_PARAM.search(path)
     if by_id is not None:
         return normalize_url(f"https://www.ozon.ru/product/{by_id.group(1)}/")
+    short = SHORT_PATH.match(path)
+    if short is not None:
+        return normalize_url(f"https://ozon.ru/t/{short.group(1)}")
     raise PriceWatcherError(ErrorCode.INVALID_URL)
+
+
+def is_short(url: NormalizedUrl) -> bool:
+    """Короткая ссылка «Поделиться»: ozon.ru/t/<код>."""
+    return SHORT_PATH.match(url.url.split(url.host, 1)[1]) is not None
 
 
 def sku_of(page_url: NormalizedUrl) -> str:

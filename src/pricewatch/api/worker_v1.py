@@ -93,6 +93,7 @@ class ResultIn(BaseModel):
     site_name: Annotated[str, Field(max_length=SITE_NAME_MAX * 2)] | None = None
     fetch_method: Literal["http", "browser"] | None = None
     duration_ms: Annotated[int, Field(ge=0, le=DURATION_MAX_MS)] | None = None
+    card_url: Annotated[str, Field(min_length=9, max_length=2048)] | None = None
 
 
 @router.post("/claim")
@@ -127,7 +128,7 @@ def heartbeat(body: HeartbeatIn, request: Request, worker_id: int = Depends(curr
 def result(body: ResultIn, request: Request, worker_id: int = Depends(current_worker)) -> Response:
     context = get_context(request)
     fields = body.model_dump(exclude={"task_id"})
-    submit_result(context.unit_of_work(), worker_id, body.task_id, WorkerResult(**fields), context.clock())
+    submit_result(context.unit_of_work(), worker_id, body.task_id, WorkerResult(**fields), context.clock(), context.links)
     return Response(status_code=204)
 
 

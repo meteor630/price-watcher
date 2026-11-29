@@ -430,6 +430,10 @@ class LinkTarget(Protocol):
     @property
     def store_name(self) -> str: ...
     @property
+    def short(self) -> bool:
+        """Короткая ссылка магазина: адрес карточки узнает первая проверка worker."""
+        ...
+    @property
     def has_card_price(self) -> bool: ...
     @property
     def min_delay_ms(self) -> int: ...
@@ -521,6 +525,10 @@ class TrackedLinkRepository(Protocol):
         ...
     def baseline_title(self, tracked_link_id: int) -> str | None: ...
     def set_baseline_title(self, tracked_link_id: int, title: str) -> None: ...
+    def address(self, tracked_link_id: int) -> str: ...
+    def replace_address(self, tracked_link_id: int, normalized_url: str) -> bool:
+        """Поставить ссылке другой адрес; False — такой адрес в этом регионе уже у другой ссылки (адрес не меняется)."""
+        ...
     def set_image_if_missing(self, tracked_link_id: int, image_path: str) -> bool:
         """Записать путь фото, если у ссылки его ещё нет; False — фото уже есть."""
         ...
@@ -739,6 +747,16 @@ class RunProgress:
 
 
 @dataclass(frozen=True, slots=True)
+class RunFailure:
+    """Ссылка товара пользователя, проверка которой в запуске закончилась ошибкой."""
+
+    item_id: int
+    item_name: str
+    store_id: int
+    error_code: str
+
+
+@dataclass(frozen=True, slots=True)
 class RunInfo:
     progress: RunProgress
     started_at: datetime | None
@@ -796,6 +814,9 @@ class QueueRepository(Protocol):
     def slot_taken(self, slot_key: str) -> bool: ...
     def active_run(self) -> RunProgress | None:
         """Идущий плановый или ручной запуск."""
+        ...
+    def run_failures(self, run_id: int, user_id: int) -> list[RunFailure]:
+        """Ошибки запуска по ссылкам неудалённых товаров пользователя (действующие привязки), по названию товара."""
         ...
     def latest_run(self) -> RunInfo | None:
         """Последний плановый или ручной запуск (идущий или завершённый)."""

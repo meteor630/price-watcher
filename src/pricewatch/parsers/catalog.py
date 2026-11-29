@@ -5,6 +5,9 @@
 Любой другой сайт разбирает общий парсер; магазин для него создаётся сам (решение 06.10.2026),
 название — имя сайта, позже его уточнит og:site_name.
 
+Короткая ссылка магазина (Ozon «Поделиться», ozon.ru/t/<код>) — `short=True`: сервер перейти по ней не может,
+её раскрывает первая проверка worker, и сервер заменяет ссылку адресом карточки (application.worker_protocol).
+
 Пауза между запросами к магазину по умолчанию (решение 06.10.2026): 2 с без браузера,
 5 с в браузере (worker добавляет к ней случайные 0–4 с), 60 с для Авито.
 """
@@ -29,13 +32,14 @@ class KnownStore:
     has_card_price: bool
     min_delay_ms: int
     canonical: Callable[[NormalizedUrl], NormalizedUrl]
+    short: Callable[[NormalizedUrl], bool] = lambda url: False
 
 
 KNOWN_STORES = (
     KnownStore(wildberries.KEY, "wildberries.ru", "Wildberries", False, BROWSER_DELAY_MS, wildberries.canonical_url),
     KnownStore(regard.KEY, "regard.ru", "Регард", False, HTTP_DELAY_MS, regard.canonical_url),
     KnownStore(dns.KEY, "dns-shop.ru", "DNS", False, BROWSER_DELAY_MS, dns.canonical_url),
-    KnownStore(ozon.KEY, "ozon.ru", "Ozon", True, BROWSER_DELAY_MS, ozon.canonical_url),
+    KnownStore(ozon.KEY, "ozon.ru", "Ozon", True, BROWSER_DELAY_MS, ozon.canonical_url, ozon.is_short),
     KnownStore(yandex_market.KEY, "market.yandex.ru", "Яндекс Маркет", True, HTTP_DELAY_MS, yandex_market.canonical_url),
     KnownStore(avito.KEY, "avito.ru", "Авито", False, AVITO_DELAY_MS, avito.canonical_url),
 )
@@ -50,6 +54,8 @@ class StoreLink:
     has_card_price: bool
     min_delay_ms: int
     auto_created: bool
+    # Короткая ссылка: адрес карточки узнает первая проверка worker.
+    short: bool = False
 
 
 class LinkCatalog:
@@ -62,7 +68,7 @@ class LinkCatalog:
         if known is None:
             return StoreLink(url.url, url.store_host, UNIVERSAL, url.store_host[:100], False, HTTP_DELAY_MS, True)
         card = known.canonical(url)
-        return StoreLink(card.url, known.host, known.key, known.name, known.has_card_price, known.min_delay_ms, False)
+        return StoreLink(card.url, known.host, known.key, known.name, known.has_card_price, known.min_delay_ms, False, known.short(card))
 
     def _known(self, store_host: str) -> KnownStore | None:
         labels = store_host.split(".")

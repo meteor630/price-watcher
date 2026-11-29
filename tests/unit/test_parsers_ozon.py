@@ -29,11 +29,12 @@ REGULAR = f"7{THIN}185{THIN}₽"
 class FakeBrowser:
     def __init__(self, html: str = SAMPLE, status: int = 200) -> None:
         self.html, self.status = html, status
+        self.final_url: str | None = None
         self.calls: list[tuple[str, str]] = []
 
     def fetch(self, url: NormalizedUrl, store_key: str, ready, timeout_s: float = 25.0, probe_js=None) -> BrowserPage:  # type: ignore[no-untyped-def]
         self.calls.append((url.url, store_key))
-        page = BrowserPage(url, url.url, self.status, self.html)
+        page = BrowserPage(url, self.final_url or url.url, self.status, self.html)
         ready(page)
         return page
 
@@ -144,7 +145,30 @@ def test_widget_without_amounts_is_layout_change() -> None:
     assert error(FakeBrowser(html)).code is ErrorCode.LAYOUT_CHANGED
 
 
-@pytest.mark.parametrize("raw", ["https://www.ozon.ru/", "https://www.ozon.ru/category/zaryadnye-ustroystva-15791/", "https://www.ozon.ru/product/abc/"])
+def test_short_share_link_is_kept_and_browser_follows_it_to_the_card() -> None:
+    short = "https://ozon.ru/t/AYSPuP6?utm=x"
+    browser = FakeBrowser()
+    browser.final_url = URL + "?from=share_ios&short=AYSPuP6"
+
+    product = parse(browser, url=short)
+
+    assert canonical_url(normalize_url(short)).url == "https://ozon.ru/t/AYSPuP6"
+    assert browser.calls == [("https://ozon.ru/t/AYSPuP6", "ozon")]
+    assert product.price_minor == 718_500  # браузер перешёл по короткой ссылке на карточку
+    assert product.card_url == URL  # адрес карточки — серверу, чтобы заменить короткую ссылку
+    assert parse(FakeBrowser()).card_url is None  # обычная ссылка адрес не сообщает
+
+
+def test_short_link_in_batch_goes_one_by_one_without_json_request() -> None:
+    browser = BatchBrowser([page_json("json_card_price")])
+
+    results = batch(browser, ["https://ozon.ru/t/AYSPuP6", CARPET])
+
+    assert results[0] is None and results[1] is not None
+    assert len(browser.requested) == 1 and "AYSPuP6" not in browser.requested[0]
+
+
+@pytest.mark.parametrize("raw", ["https://www.ozon.ru/", "https://www.ozon.ru/category/zaryadnye-ustroystva-15791/", "https://www.ozon.ru/product/abc/", "https://ozon.ru/t/"])
 def test_address_without_product_is_invalid(raw: str) -> None:
     with pytest.raises(PriceWatcherError) as caught:
         canonical_url(normalize_url(raw))

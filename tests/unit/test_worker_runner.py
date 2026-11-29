@@ -511,3 +511,19 @@ def test_batch_keeps_leases_of_all_its_tasks_while_checking() -> None:
     worker.join(5)
 
     assert [task_id for task_id, _ in client.results] == [1, 2, 3]
+
+
+def test_card_address_of_short_link_goes_to_server() -> None:
+    client = FakeClient([])
+    product = ParsedProduct("Рамка", 729_500, 698_700, Availability.IN_STOCK, None, "spb", card_url="https://www.ozon.ru/product/ramka-1609432560/")
+
+    runner(client, FakeParsers(Parsed(product, None))).process(task())
+
+    assert client.results[0][1]["card_url"] == "https://www.ozon.ru/product/ramka-1609432560/"
+    assert "card_url" not in runner_payload_without_card()
+
+
+def runner_payload_without_card() -> dict:
+    client = FakeClient([])
+    runner(client, FakeParsers()).process(task())
+    return client.results[0][1]

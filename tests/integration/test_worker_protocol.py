@@ -1,6 +1,7 @@
 """Протокол worker на настоящей базе: токены, аренда заданий, результат в историю цен."""
 
 import uuid
+from dataclasses import replace
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
@@ -438,3 +439,91 @@ def test_threshold_from_settings_applies_to_new_results(engine: Engine) -> None:
     finally:
         with engine.begin() as db:
             db.execute(text("DELETE FROM settings WHERE key = 'price_jump_max_percent'"))
+
+
+# --- короткая ссылка Ozon: адрес карточки от первой проверки ---
+
+CARD = "https://www.ozon.ru/product/tsifrovaya-pikselnaya-fotoramka-divoom-pixoo-64-1609432560/"
+
+
+def short_link(engine: Engine, code: str) -> object:
+    added = add(engine, "ozon.ru", f"t/{code}")
+    assert query(engine, "SELECT normalized_url FROM tracked_links WHERE id = :l", l=added.tracked_link_id) == [(f"https://ozon.ru/t/{code}",)]
+    return added
+
+
+def checked_with(engine: Engine, worker_id: int, card_url: str, *, links: LinkCatalog | None = None) -> None:
+    task = claim_task(uow(engine), worker_id, NOW)
+    assert task is not None
+    submit_result(uow(engine), worker_id, task.task_id, replace(OK, card_url=card_url), NOW, LinkCatalog() if links is None else links)
+
+
+def address(engine: Engine, link_id: int) -> str:
+    return query(engine, "SELECT normalized_url FROM tracked_links WHERE id = :l", l=link_id)[0][0]
+
+
+def test_short_link_gets_card_address_from_first_check(engine: Engine) -> None:
+    worker_id = worker(engine)
+    drain(engine, worker_id)
+    code = uuid.uuid4().hex[:8]
+    added = short_link(engine, code)
+
+    checked_with(engine, worker_id, CARD.replace("1609432560", "1609432561") + "?from=share_ios&short=" + code)
+
+    assert address(engine, added.tracked_link_id) == CARD.replace("1609432560", "1609432561")
+
+
+@pytest.mark.parametrize(
+    "card_url",
+    [
+        "https://www.wildberries.ru/catalog/1136432918/detail.aspx",  # другой магазин
+        "https://ozon.ru/t/OTHERCODE",  # снова короткая
+        "https://www.ozon.ru/category/kabeli-1/",  # не карточка
+    ],
+)
+def test_wrong_card_address_leaves_short_link(engine: Engine, card_url: str) -> None:
+    worker_id = worker(engine)
+    drain(engine, worker_id)
+    added = short_link(engine, uuid.uuid4().hex[:8])
+
+    checked_with(engine, worker_id, card_url)
+
+    assert address(engine, added.tracked_link_id).startswith("https://ozon.ru/t/")
+
+
+def test_regular_link_address_is_never_replaced(engine: Engine) -> None:
+    worker_id = worker(engine)
+    drain(engine, worker_id)
+    added = add(engine, "www.ozon.ru", "product/kabel-1944290355/")
+    before = address(engine, added.tracked_link_id)
+
+    checked_with(engine, worker_id, CARD)
+
+    assert address(engine, added.tracked_link_id) == before
+
+
+def test_card_address_already_tracked_leaves_short_link(engine: Engine) -> None:
+    worker_id = worker(engine)
+    drain(engine, worker_id)
+    taken = CARD.replace("1609432560", str(1_000_000_000 + uuid.uuid4().int % 10**9))
+    existing = add(engine, "www.ozon.ru", taken.split("ozon.ru/", 1)[1])
+    drain(engine, worker_id)
+    added = short_link(engine, uuid.uuid4().hex[:8])
+
+    checked_with(engine, worker_id, taken)
+
+    assert address(engine, added.tracked_link_id).startswith("https://ozon.ru/t/")
+    assert address(engine, existing.tracked_link_id) == taken
+
+
+def test_card_url_only_with_successful_https_result(engine: Engine) -> None:
+    worker_id = worker(engine)
+    drain(engine, worker_id)
+    short_link(engine, uuid.uuid4().hex[:8])
+    task = claim_task(uow(engine), worker_id, NOW)
+    assert task is not None
+
+    for result in (WorkerResult("TIMEOUT", card_url=CARD), replace(OK, card_url="http://www.ozon.ru/product/x-1609432560/")):
+        with pytest.raises(PriceWatcherError) as error:
+            submit_result(uow(engine), worker_id, task.task_id, result, NOW, LinkCatalog())
+        assert error.value.details["fields"] == {"card_url": "invalid"}

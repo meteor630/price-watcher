@@ -284,7 +284,8 @@ class Runner:
 
 def _success(parsed: Parsed) -> dict[str, Any]:
     product = parsed.product
-    return {
+    card = {} if product.card_url is None else {"card_url": product.card_url}
+    return card | {
         "status": "ok",
         "price_minor": product.price_minor,
         "card_price_minor": product.card_price_minor,

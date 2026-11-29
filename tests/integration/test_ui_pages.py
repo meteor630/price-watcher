@@ -347,3 +347,20 @@ def test_row_actions_are_aligned_on_phone(browser: Browser, site: tuple[str, See
     page.context.close()
 
     assert problems == []
+
+
+@pytest.mark.parametrize("width", [375, 1440])
+@pytest.mark.parametrize("theme", THEMES)
+def test_run_errors_panel_opens_and_meets_page_rules(browser: Browser, site: tuple[str, Seeded], sessions: dict[str, dict], width: int, theme: str) -> None:
+    # Просьба владельца 29.11.2026: какие товары последняя проверка не смогла проверить и почему — отдельной панелью внизу главной.
+    origin, seeded = site
+    page, errors = open_page(browser, origin, seeded.pages["home"], sessions["admin"], width, theme)
+
+    page.click("#run-errors")
+    page.wait_for_selector("[data-run-failures]")
+    reasons = page.locator(".failure-row__reason").all_inner_texts()
+    problems = page.evaluate(PAGE_CHECKS_JS) + errors
+    page.context.close()
+
+    assert "Страница магазина изменилась, цену прочитать не удалось." in reasons and "Магазин не ответил вовремя. Проверка повторится позже." in reasons
+    assert problems == []
