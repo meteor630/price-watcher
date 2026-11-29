@@ -115,7 +115,7 @@ def test_finished_run_shows_facts_and_errors_panel_lists_own_items_with_reason(c
     errors = client.get("/web/dashboard/errors").text
 
     assert "Последняя проверка" in home and "6 октября, 15:00" in home
-    assert 'run-summary__fact run-summary__fact--bad' in home and "Заняла" in home and "2 мин" in home
+    assert "проверено 1 из 3" in home and "2 ошибки — какие?" in home and "заняла 2 мин" in home
     assert 'id="run-errors"' in home and "Не удалось проверить" in home and 'href="/web/#run-errors"' in home
     assert "Магазин не ответил вовремя. Проверка повторится позже." in errors
     assert errors.count('data-error-code="TIMEOUT"') == 1 and "BLOCKED" not in errors
@@ -133,7 +133,7 @@ def test_without_own_errors_there_is_no_errors_panel(client: TestClient, engine:
     home = client.get("/web/").text
 
     assert 'id="run-errors"' not in home
-    assert "Ошибки — в ссылках товаров других пользователей." in home
+    assert "2 ошибки в товарах других пользователей" in home and 'href="/web/#run-errors"' not in home
     assert "В последней проверке ошибок не было." in client.get("/web/dashboard/errors").text
 
 

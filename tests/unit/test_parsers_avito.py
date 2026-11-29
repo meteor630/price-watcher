@@ -120,3 +120,32 @@ def test_closed_listing_without_price_in_json_ld() -> None:
     html = CLOSED.replace('"price":"30000",', "")
 
     assert parse(FakeBrowser(html)).availability is Availability.OUT_OF_STOCK
+
+
+BUSINESS = (Path(__file__).resolve().parents[1] / "fixtures" / "stores" / "avito" / "business_listing.html").read_text(encoding="utf-8")
+RAILS = "https://www.avito.ru/sankt-peterburg/remont_i_stroitelstvo/stenovye_paneli_reykoy_4253033143"
+
+
+def test_shop_listing_without_json_ld_takes_seller_price_from_meta() -> None:
+    # Баг 29.11.2026: объявление магазина (businessMode) без JSON-LD, цена «6 758 — 7 950 ₽ за шт.» — адаптер 25 с ждал
+    # JSON-LD и писал LAYOUT_CHANGED. Цена продавца есть в meta product:price:amount — цена одной штуки.
+    browser = FakeBrowser(BUSINESS)
+
+    product = parse(browser, url=RAILS)
+
+    assert (product.title, product.price_minor, product.availability) == ("Стеновые панели рейкой", 795_000, Availability.IN_STOCK)
+    assert product.notes == ("на странице цена за шт. диапазоном: 6 758 — 7 950 ₽, взята цена одной штуки",)
+
+
+def test_shop_listing_is_ready_without_waiting_for_json_ld() -> None:
+    seen: list[bool] = []
+
+    class Watching(FakeBrowser):
+        def fetch(self, url, store_key, ready, timeout_s=25.0, probe_js=None):  # type: ignore[no-untyped-def]
+            page = BrowserPage(url, url.url, 200, self.html)
+            seen.append(ready(page))
+            return page
+
+    parse(Watching(BUSINESS), url=RAILS)
+
+    assert seen == [True]
