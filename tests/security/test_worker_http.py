@@ -74,7 +74,10 @@ def claim(client: TestClient, token: str) -> dict:
     return response.json()
 
 
-ROUTES = [("/worker/v1/claim", None), ("/worker/v1/heartbeat", {"task_id": 1}), ("/worker/v1/result", {"task_id": 1, "status": "TIMEOUT"})]
+ROUTES = [
+    ("/worker/v1/claim", None), ("/worker/v1/claim-more", {"task_id": 1, "limit": 5}), ("/worker/v1/heartbeat", {"task_id": 1}),
+    ("/worker/v1/result", {"task_id": 1, "status": "TIMEOUT"}),
+]
 
 
 @pytest.mark.parametrize(("path", "body"), ROUTES)
@@ -123,8 +126,22 @@ def test_someone_elses_task_is_not_found(client: TestClient, engine: Engine) -> 
 
     beat = client.post("/worker/v1/heartbeat", json={"task_id": task_id}, headers=bearer(stranger))
     result = client.post("/worker/v1/result", json={"task_id": task_id, "status": "TIMEOUT"}, headers=bearer(stranger))
+    more = client.post("/worker/v1/claim-more", json={"task_id": task_id, "limit": 5}, headers=bearer(stranger))
 
-    assert (beat.status_code, result.status_code) == (404, 404)
+    assert (beat.status_code, result.status_code, more.status_code) == (404, 404, 404)
+
+
+def test_claim_more_over_http_and_strict_body(client: TestClient, engine: Engine) -> None:
+    token = worker_token(engine)
+    queued_link(engine)
+    task_id = claim(client, token)["task"]["task_id"]
+
+    more = client.post("/worker/v1/claim-more", json={"task_id": task_id, "limit": 24}, headers=bearer(token))
+
+    assert more.status_code == 200 and more.json() == {"tasks": []}  # у магазина больше ничего не ждёт
+    for body in ({"task_id": task_id, "limit": 0}, {"task_id": task_id, "limit": 101}, {"task_id": task_id, "limit": "5"},
+                 {"task_id": task_id, "limit": 5, "extra": 1}, {"task_id": task_id}):
+        assert client.post("/worker/v1/claim-more", json=body, headers=bearer(token)).status_code == 422, body
 
 
 @pytest.mark.parametrize(

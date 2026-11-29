@@ -25,10 +25,12 @@ from pricewatch.worker.runner import Runner
 class LaneProcessor:
     """Полоса одного магазина: свой Runner, свои парсеры (свой профиль Chrome) и загрузчик фото."""
 
-    def __init__(self, api: ApiClient, parsers: Parsers, images: ImageLoader, gate: EgressGate, wait: Callable[[float], bool]) -> None:
+    def __init__(
+        self, api: ApiClient, parsers: Parsers, images: ImageLoader, gate: EgressGate, limit: DailyTaskLimit, wait: Callable[[float], bool]
+    ) -> None:
         self._parsers = parsers
         self._images = images
-        self._runner = Runner(api, parsers, images, gate=gate, wait=wait)
+        self._runner = Runner(api, parsers, images, gate=gate, limit=limit, wait=wait)
 
     def process(self, task: Task) -> None:
         self._runner.process(task)
@@ -70,7 +72,7 @@ def main() -> int:
 
         def lane(wait: Callable[[float], bool]) -> LaneProcessor:
             # Создаётся в потоке полосы: браузер магазина принадлежит этому потоку.
-            return LaneProcessor(api, Parsers(settings.profiles_dir, tabs), ImageLoader(), gate, wait)
+            return LaneProcessor(api, Parsers(settings.profiles_dir, tabs, wait), ImageLoader(), gate, limit, wait)
 
         dispatcher = Dispatcher(api, lane, limit, lanes=settings.lanes, poll_seconds=settings.poll_seconds)
         for name in ("SIGINT", "SIGTERM"):

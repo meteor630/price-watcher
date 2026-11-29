@@ -17,7 +17,7 @@ from pricewatch.domain.errors import ErrorCode, PriceWatcherError
 from pricewatch.domain.pricing import Availability
 from pricewatch.parsers.browser import BrowserPage, CapturedJson, JsonReply, OpenPage
 from pricewatch.parsers.contract import ParsedProduct
-from pricewatch.parsers.stores.wildberries import WildberriesParser, article_id
+from pricewatch.parsers.stores.wildberries import BATCH_SIZE, WildberriesParser, article_id
 from pricewatch.parsers.urls import NormalizedUrl, normalize_url
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "stores" / "wildberries"
@@ -209,3 +209,76 @@ def test_changed_format_is_layout_change(geo: object, detail: object) -> None:
 
 def test_long_title_is_cut_to_limit() -> None:
     assert len(parse(FakeBrowser(site_page(), detail=detail_with(name="Лампа " * 200))).title or "") == 500
+
+
+# --- пачка (часть А, срез А4): карточки нескольких артикулов одним запросом изнутри страницы ---
+
+OTHER = 2222222222
+
+
+def two_products(second_quantity: int = 5) -> dict:
+    detail = copy.deepcopy(DETAIL)
+    second = copy.deepcopy(detail["products"][0])
+    second.update(id=OTHER, name="Второй товар", totalQuantity=second_quantity)
+    detail["products"].append(second)
+    return detail
+
+
+def batch(browser: FakeBrowser, articles: list[int]) -> list:
+    urls = [normalize_url(f"https://www.wildberries.ru/catalog/{article}/detail.aspx") for article in articles]
+    return WildberriesParser(browser).parse_batch(urls, "spb")  # type: ignore[arg-type]
+
+
+def test_batch_asks_all_articles_at_once_with_the_same_price_as_single_check() -> None:
+    browser = FakeBrowser(site_page(), detail=two_products())
+
+    first, second = batch(browser, [ARTICLE, OTHER])
+
+    single = parse(FakeBrowser(site_page()))
+    assert (first.price_minor, first.card_price_minor, first.availability, first.title) == (
+        single.price_minor, None, Availability.IN_STOCK, single.title,
+    )
+    assert first.image_url is None  # фото — только при обычной проверке
+    assert (second.title, second.availability) == ("Второй товар", Availability.IN_STOCK)
+    detail_requests = [url for url, _ in browser.calls if "/cards/v4/detail" in url]
+    assert len(detail_requests) == 1 and parse_qs(urlsplit(detail_requests[0]).query)["nm"] == [f"{ARTICLE};{OTHER}"]
+    assert len(browser.opened) == 1
+
+
+def test_batch_article_missing_in_answer_goes_one_by_one_and_sold_out_is_out_of_stock() -> None:
+    browser = FakeBrowser(site_page(), detail=two_products(second_quantity=0))
+
+    results = batch(browser, [ARTICLE, OTHER, 3333333333])
+
+    assert results[1].availability is Availability.OUT_OF_STOCK and results[1].price_minor is None
+    assert results[2] is None
+
+
+def test_batch_broken_item_is_its_own_error() -> None:
+    detail = two_products()
+    detail["products"][1]["totalQuantity"] = "много"
+
+    results = batch(FakeBrowser(site_page(), detail=detail), [ARTICLE, OTHER])
+
+    assert results[0] is not None
+    assert isinstance(results[1], PriceWatcherError) and results[1].code is ErrorCode.LAYOUT_CHANGED
+
+
+@pytest.mark.parametrize(
+    ("browser", "code"),
+    [
+        (FakeBrowser(site_page(), detail_status=403), ErrorCode.BLOCKED),
+        (FakeBrowser(site_page(), detail="{}"), ErrorCode.LAYOUT_CHANGED),
+        (FakeBrowser(site_page(), geo={**GEO, "address": "Москва"}), ErrorCode.REGION_MISMATCH),
+        (FakeBrowser(site_page(captured=[], html="<html>Почти готово</html>")), ErrorCode.BLOCKED),
+    ],
+)
+def test_whole_batch_failure_is_raised(browser: FakeBrowser, code: ErrorCode) -> None:
+    with pytest.raises(PriceWatcherError) as caught:
+        batch(browser, [ARTICLE, OTHER])
+    assert caught.value.code is code
+
+
+def test_batch_size_is_limited() -> None:
+    with pytest.raises(ValueError):
+        batch(FakeBrowser(site_page()), [ARTICLE] * (BATCH_SIZE + 1))

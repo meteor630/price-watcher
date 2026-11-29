@@ -13,10 +13,18 @@
 Цены в JSON — в копейках: `price.product` — цена покупателя, `price.basic` — зачёркнутая.
 Цену с WB Кошельком сервер не присылает (её считает страница), поэтому цены по карте нет.
 Фото — по адресу карточки на CDN, который страница запрашивает сама.
+
+Пачка (часть А, срез А4; запрос карточек с `nm=id1;id2;…` — как в github.com/Vladimir-Human/ru-marketplace-mcp, MIT,
+код свой): тот же запрос карточки изнутри одной открытой страницы, но сразу на BATCH_SIZE артикулов. Открытый адрес
+card.wb.ru через curl_cffi с отпечатком Chrome проверен 28.11.2026 — по-прежнему 403, поэтому только из страницы.
+Цена та же, что при проверке по одной (`price.product`, без WB Кошелька). Артикула нет в ответе — обычная проверка
+(откат пишет в журнал Runner); фото — только при обычной проверке.
 """
 
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from urllib.parse import quote
 
@@ -33,35 +41,64 @@ REGIONS = {"spb": ("Санкт-Петербург", 59.9386, 30.3141)}
 CARD_CDN = re.compile(r"^(https://[a-z0-9.-]+\.wbbasket\.ru/vol\d+/part\d+/(\d+))/info/")
 DETAIL_PATH = "/__internal/u-card/cards/v4/detail"
 SITE_HEADERS = ("deviceid", "x-requested-with", "x-spa-version")
+BATCH_SIZE = 50
 
 
 class WildberriesParser:
     key = KEY
     hosts = frozenset({"wildberries.ru"})
 
+    batch_size = BATCH_SIZE
+
     def __init__(self, browser: StoreBrowser) -> None:
         self._browser = browser
 
     def parse(self, url: NormalizedUrl, region_code: str) -> ParsedProduct:
         article = article_id(url)
+        with self._detail(url, [article], region_code) as (detail, page):
+            return product_from_detail(detail, article, region_code, card_image(page, article))
+
+    def parse_batch(self, urls: list[NormalizedUrl], region_code: str) -> list[ParsedProduct | PriceWatcherError | None]:
+        """Карточки пачкой одним запросом. None — артикула нет в ответе (проверить обычным путём).
+        Ошибка всей пачки (защита, город, вид ответа) поднимается PriceWatcherError."""
+        if len(urls) > BATCH_SIZE:
+            raise ValueError("пачка Wildberries — не больше BATCH_SIZE товаров")
+        articles = [article_id(url) for url in urls]
+        with self._detail(urls[0], articles, region_code) as (detail, _):
+            found = {item.get("id"): item for item in _products(detail) if isinstance(item, dict)}
+        results: list[ParsedProduct | PriceWatcherError | None] = []
+        for article in articles:
+            item = found.get(article)
+            if item is None:
+                results.append(None)
+                continue
+            try:
+                results.append(_product(item, region_code, None))
+            except PriceWatcherError as error:
+                results.append(error)
+        return results
+
+    @contextmanager
+    def _detail(self, url: NormalizedUrl, articles: list[int], region_code: str) -> Iterator[tuple[JsonReply, BrowserPage]]:
+        """Открыть карточку `url`, подтвердить город и запросить изнутри неё JSON карточек `articles` для этого города."""
         if region_code not in REGIONS:
             raise PriceWatcherError(ErrorCode.REGION_MISMATCH, {"region": region_code})
         city, latitude, longitude = REGIONS[region_code]
-        page_url = canonical_url(url)
         geo_url = normalize_url(
             "https://user-geo-data.wildberries.ru/get-geo-info"
             f"?currency=RUB&latitude={latitude}&longitude={longitude}&locale=ru&address={quote(city)}&dt=0"
         )
-        with self._browser.open(page_url, KEY, _site_asked_card) as opened:
+        with self._browser.open(canonical_url(url), KEY, _site_asked_card) as opened:
             site_request = _site_card_request(opened.page)
             if site_request is None:
                 raise PriceWatcherError(ErrorCode.BLOCKED if looks_blocked(opened.page) else ErrorCode.LAYOUT_CHANGED)
             headers = site_headers(site_request)
             (geo,) = opened.fetch_json([geo_url])
             dest = region_dest(geo, city)
-            detail_url = normalize_url(f"https://www.wildberries.ru{DETAIL_PATH}?appType=1&curr=rub&dest={dest}&spp=30&nm={article}")
+            nm = ";".join(str(article) for article in articles)
+            detail_url = normalize_url(f"https://www.wildberries.ru{DETAIL_PATH}?appType=1&curr=rub&dest={dest}&spp=30&nm={nm}")
             (detail,) = opened.fetch_json([detail_url], headers)
-            return product_from_detail(detail, article, region_code, card_image(opened.page, article))
+            yield detail, opened.page
 
 
 def canonical_url(url: NormalizedUrl) -> NormalizedUrl:
@@ -91,14 +128,21 @@ def region_dest(reply: JsonReply, city: str) -> int:
 
 
 def product_from_detail(reply: JsonReply, article: int, region_code: str, image_url: str | None) -> ParsedProduct:
+    product = next((item for item in _products(reply) if isinstance(item, dict) and item.get("id") == article), None)
+    if product is None:
+        raise PriceWatcherError(ErrorCode.PRICE_NOT_FOUND, {"reason": "no_such_article"})
+    return _product(product, region_code, image_url)
+
+
+def _products(reply: JsonReply) -> list[Any]:
     data = _json(reply)
     products = data.get("products") if isinstance(data, dict) else None
     if not isinstance(products, list):
         raise PriceWatcherError(ErrorCode.LAYOUT_CHANGED, {"reason": "detail_format"})
-    product = next((item for item in products if isinstance(item, dict) and item.get("id") == article), None)
-    if product is None:
-        raise PriceWatcherError(ErrorCode.PRICE_NOT_FOUND, {"reason": "no_such_article"})
+    return products
 
+
+def _product(product: dict[str, Any], region_code: str, image_url: str | None) -> ParsedProduct:
     prices = [_size_price(size) for size in product.get("sizes") or [] if isinstance(size, dict)]
     prices = [price for price in prices if price is not None]
     quantity = product.get("totalQuantity")

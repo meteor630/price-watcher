@@ -1,0 +1,18 @@
+{
+ "widgetStates": {
+  "webAddToCart-13432895-default-1": "{\"firstButton\": {\"isInCart\": false}}",
+  "webPrice-3121879-default-1": "{\"isAvailable\": true, \"cardPrice\": \"7 654 ₽\", \"price\": \"8 070 ₽\", \"originalPrice\": \"20 092 ₽\", \"link\": \"/modal/pdpListOfBanks?product_id=1648832561\"}",
+  "webProductHeading-3385933-default-1": "{\"title\": \"Koza Home Ковер 160x230 см 7 мм геометрический серый, кремовый\"}",
+  "webAddToCart-8707205-default-1": "{\"firstButton\": {\"isInCart\": false}}"
+ },
+ "location": {
+  "current": {
+   "city": "Санкт-Петербург",
+   "country": "Россия"
+  }
+ },
+ "pageInfo": {
+  "url": "/product/koza-home-kover-160x230-sm-7-mm-geometricheskiy-seryy-kremovyy-1648832561/?sh=000000000A",
+  "pageType": "pdp"
+ }
+}

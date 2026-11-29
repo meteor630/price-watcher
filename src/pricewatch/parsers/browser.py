@@ -19,6 +19,7 @@ Playwright, у которого закрыты признаки управляе
 иначе Chrome мог бы соединяться мимо прокси. Адрес самой страницы проверяется до открытия.
 """
 
+import re
 import shutil
 import threading
 import time
@@ -100,6 +101,19 @@ FETCH_JSON_JS = """async ([urls, headers, maxBytes]) => Promise.all(urls.map(asy
 }))"""
 
 
+# POST формы изнутри страницы на её же сайт (адрес — только путь): так сайт сам отправляет свои запросы состояния.
+POST_FORM_JS = """async ([path, form, headers, maxBytes]) => {
+    try {
+        const response = await fetch(path, {method: "POST", credentials: "include", headers: headers, body: new URLSearchParams(form)});
+        const text = await response.text();
+        return [response.status, text.length > maxBytes ? null : text];
+    } catch (error) {
+        return [0, null];
+    }
+}"""
+SAME_SITE_PATH = re.compile(r"^/(?![/\\])\S*$")  # «//сайт» и «/\сайт» браузер понял бы как другой сайт
+
+
 @dataclass(frozen=True, slots=True)
 class JsonReply:
     status: int  # 0 — запрос не дошёл (сеть, прокси отказал)
@@ -164,6 +178,19 @@ class OpenPage:
         except Error as error:
             raise PriceWatcherError(ErrorCode.TIMEOUT, {"reason": "browser_failed"}) from error
         return [JsonReply(int(status), body) for status, body in raw]
+
+    def post_form(self, path: str, form: dict[str, str], headers: dict[str, str]) -> JsonReply:
+        """POST формы изнутри страницы на её же сайт: только путь (не адрес другого сайта), cookies магазина,
+        тот же проверяющий прокси."""
+        if SAME_SITE_PATH.match(path) is None:
+            raise ValueError("только путь на сайте открытой страницы")
+        if self._tab is None:
+            raise RuntimeError("страница уже закрыта")
+        try:
+            status, body = self._tab.evaluate(POST_FORM_JS, [path, form, headers, CAPTURED_MAX_BYTES])
+        except Error as error:
+            raise PriceWatcherError(ErrorCode.TIMEOUT, {"reason": "browser_failed"}) from error
+        return JsonReply(int(status), body)
 
 
 class StoreBrowser(Protocol):

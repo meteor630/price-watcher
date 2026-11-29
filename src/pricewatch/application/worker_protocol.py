@@ -2,8 +2,11 @@
 
 - Токен worker — 32 случайных байта, в базе HMAC с назначением WORKER. Ротация: администратор
   выпускает новый токен, старый и новый действуют вместе; первый вход с новым гасит старый.
-- Задание выдаётся в аренду на 2 минуты, worker продлевает её, пока работает. Одновременно —
-  не больше одного задания на магазин; магазины выключенные и на паузе пропускаются.
+- Задание выдаётся в аренду на 2 минуты, worker продлевает её, пока работает. Магазин, у которого есть задание
+  в аренде, другим не выдаётся; магазины выключенные и на паузе пропускаются.
+- Пачка (часть А, срез А3): worker, у которого есть действующее задание магазина, может взять ещё до BATCH_MAX
+  ждущих заданий того же магазина — магазины, которые отдают цены пачкой (DNS), проверяются одним запросом.
+  Пачка не обходит паузу и выключение магазина; без своего действующего задания — NOT_FOUND.
 - Результат — недоверенный ввод: допустимые статусы, цены в копейках в пределах, длины строк.
   Результат по чужому или просроченному заданию отклоняется (NOT_FOUND); повтор уже принятого
   результата ничего не меняет.
@@ -36,6 +39,7 @@ from pricewatch.domain.store_pause import PAUSE_REASONS, next_step
 from pricewatch.domain.tokens import Purpose, keyed_hash, new_token
 
 LEASE = timedelta(minutes=2)
+BATCH_MAX = 100
 WORKER_NAME_MAX = 80
 WORKER_FAILURE = "worker"
 DOMAIN_REFUSED_KIND = "worker_domain_refused"
@@ -115,6 +119,17 @@ def claim_task(uow: UnitOfWork, worker_id: int, now: datetime) -> ClaimedTask | 
         task = uow.queue.claim(worker_id, now, now + LEASE)
         uow.commit()
     return task
+
+
+def claim_more_tasks(uow: UnitOfWork, worker_id: int, task_id: int, limit: int, now: datetime) -> list[ClaimedTask]:
+    if not 1 <= limit <= BATCH_MAX:
+        raise PriceWatcherError(ErrorCode.VALIDATION_ERROR, {"fields": {"limit": "range"}})
+    with uow:
+        tasks = uow.queue.claim_more(worker_id, task_id, limit, now, now + LEASE)
+        if tasks is None:
+            raise PriceWatcherError(ErrorCode.NOT_FOUND)
+        uow.commit()
+    return tasks
 
 
 def extend_lease(uow: UnitOfWork, worker_id: int, task_id: int, now: datetime) -> datetime:

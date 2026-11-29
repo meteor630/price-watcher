@@ -57,9 +57,18 @@ def server(engine: Engine, tmp_path: Path) -> TestClient:
 
 
 class FakeParsers:
-    def __init__(self, outcome: object) -> None:
+    def __init__(self, outcome: object, batch: int = 1) -> None:
         self.outcome = outcome
+        self.batch = batch
         self.urls: list[str] = []
+        self.batches: list[list[str]] = []
+
+    def batch_size(self, parser_key: str) -> int:
+        return self.batch
+
+    def parse_batch(self, parser_key: str, urls: list[str], region_code: str) -> list[Parsed | PriceWatcherError | None]:
+        self.batches.append(urls)
+        return [self.outcome for _ in urls]  # type: ignore[misc]
 
     def parse(self, url: str, region_code: str, parser_key: str, store_host: str, fetch_method: str | None) -> Parsed:
         self.urls.append(url)
@@ -68,14 +77,14 @@ class FakeParsers:
         return self.outcome  # type: ignore[return-value]
 
 
-def added_link(engine: Engine) -> tuple[int, str]:
+def added_link(engine: Engine, host: str | None = None) -> tuple[int, str]:
     with engine.begin() as db:
         user_id = db.execute(
             text("INSERT INTO users (login, password_hash, role, display_name) VALUES (:l, 'h', 'user', 'U') RETURNING id"), {"l": f"u{uuid.uuid4().hex[:10]}"}
         ).scalar_one()
         category = db.execute(text("INSERT INTO categories (user_id, name, name_normalized, position) VALUES (:u, 'Дом', 'дом', 0) RETURNING id"), {"u": user_id}).scalar_one()
         item = db.execute(text("INSERT INTO items (user_id, category_id, name, position) VALUES (:u, :c, 'Лампа', 0) RETURNING id"), {"u": user_id, "c": category}).scalar_one()
-    url = f"https://shop-{uuid.uuid4().hex[:8]}.example/p/lamp"
+    url = f"https://{host or f'shop-{uuid.uuid4().hex[:8]}.example'}/p/{uuid.uuid4().hex[:8]}"
     added = add_link(SqlUnitOfWork(engine), LinkCatalog(), user_id, item, url, "spb", NOW)
     return added.tracked_link_id, url
 
@@ -107,6 +116,12 @@ class NoLimit:
     def taken(self) -> None:
         return None
 
+    def reserve(self, wanted: int) -> int:
+        return wanted
+
+    def refund(self, unused: int) -> None:
+        return None
+
 
 class UntilEmpty:
     """Настоящий клиент протокола; пустая очередь останавливает диспетчер — тест проверяет всё, что было в очереди."""
@@ -122,6 +137,9 @@ class UntilEmpty:
             self.dispatcher.stop()
         self.claimed += task is not None
         return task
+
+    def claim_more(self, task_id: int, limit: int) -> list[Task]:
+        return self.api.claim_more(task_id, limit)
 
     def heartbeat(self, task_id: int) -> None:
         self.api.heartbeat(task_id)
@@ -149,7 +167,7 @@ def check_queue(server: TestClient, parsers: FakeParsers, images: ShopImages | N
     client = UntilEmpty(ApiClient(server, token))
     shop_images = images or ShopImages()
     dispatcher = Dispatcher(
-        client, lambda wait: Lane(Runner(client, parsers, shop_images, gate=OpenGate(), wait=lambda seconds: False)),
+        client, lambda wait: Lane(Runner(client, parsers, shop_images, gate=OpenGate(), limit=NoLimit(), wait=lambda seconds: False)),
         NoLimit(), lanes=2, poll_seconds=0.01,
     )
     client.dispatcher = dispatcher
@@ -194,6 +212,22 @@ def test_photo_of_new_link_is_stored_once(server: TestClient, engine: Engine, tm
         work.commit()
     check_queue(server, FakeParsers(Parsed(product, "http")), images, token=worker_token(engine))
     assert images.urls == ["https://img.example/lamp.jpg"]
+
+
+def test_store_with_batch_checks_waiting_links_in_one_go(server: TestClient, engine: Engine) -> None:
+    host = f"shop-{uuid.uuid4().hex[:8]}.example"
+    links = [added_link(engine, host) for _ in range(3)]
+    with engine.begin() as db:  # фото уже есть: пачка не скачивает фото
+        db.execute(text("UPDATE tracked_links SET image_path = 'x.webp' WHERE id = ANY(:ids)"), {"ids": [link for link, _ in links]})
+    product = ParsedProduct("Лампа", 129_900, None, Availability.IN_STOCK, None, "spb")
+    parsers = FakeParsers(Parsed(product, None), batch=24)
+
+    assert check_queue(server, parsers, token=worker_token(engine)) == 1  # одно задание через claim, два — через claim-more
+
+    assert parsers.urls == [] and [sorted(batch) for batch in parsers.batches] == [sorted(url for _, url in links)]
+    with engine.connect() as db:
+        rows = db.execute(text("SELECT status, price_minor FROM price_observations WHERE tracked_link_id = ANY(:ids)"), {"ids": [link for link, _ in links]}).all()
+    assert [tuple(row) for row in rows] == [("ok", 129_900)] * 3
 
 
 def test_store_error_lands_in_history_with_its_code(server: TestClient, engine: Engine) -> None:

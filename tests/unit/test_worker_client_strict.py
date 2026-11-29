@@ -81,3 +81,31 @@ def test_redirect_is_not_followed() -> None:
     client = client_answering(b"", status=307, headers={"location": "http://192.168.1.1/"})
     with pytest.raises(ServerUnavailable, match="HTTP 307"):
         client.claim()
+
+
+# --- пачка: claim-more разбирается так же строго ---
+
+
+def test_claim_more_gives_tasks() -> None:
+    tasks = client_answering(json.dumps({"tasks": [TASK, {**TASK, "task_id": 8}]}).encode()).claim_more(7, 23)
+    assert [task.task_id for task in tasks] == [7, 8]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"tasks": [{**TASK, "proxy": "x"}]},
+        {"tasks": [TASK], "more": True},
+        {"tasks": [TASK] * 101},
+        {"task": TASK},
+        {"tasks": None},
+    ],
+)
+def test_claim_more_answer_not_by_schema_is_rejected(answer: object) -> None:
+    with pytest.raises(ServerAnswerRejected):
+        client_answering(json.dumps(answer).encode()).claim_more(7, 100)
+
+
+def test_claim_more_with_more_tasks_than_asked_is_rejected() -> None:
+    with pytest.raises(ServerAnswerRejected):
+        client_answering(json.dumps({"tasks": [TASK, TASK, TASK]}).encode()).claim_more(7, 2)

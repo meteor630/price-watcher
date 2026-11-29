@@ -1,4 +1,4 @@
-"""Клиент протокола worker (DEVELOPMENT_ARCHITECTURE.md, раздел 8): claim, heartbeat, image, result.
+"""Клиент протокола worker (DEVELOPMENT_ARCHITECTURE.md, раздел 8): claim, claim-more (пачка), heartbeat, image, result.
 
 Сервер — адрес из настроек (свой домен), поэтому здесь обычный HTTP-клиент, а не SafeFetcher магазинов.
 Сетевой сбой при отправке результата повторяется: сервер принимает повтор без дубля. Токен worker не попадает в журнал.
@@ -24,6 +24,7 @@ TIMEOUT = httpx2.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 RESULT_ATTEMPTS = 5
 RETRY_PAUSE_S = 3.0
 ANSWER_LIMIT = 64 * 1024
+BATCH_MAX = 100
 
 
 class LeaseLost(Exception):
@@ -78,6 +79,12 @@ class ClaimIn(BaseModel):
     task: TaskIn | None
 
 
+class ClaimMoreIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    tasks: Annotated[list[TaskIn], Field(max_length=BATCH_MAX)]
+
+
 class ApiClient:
     def __init__(self, client: httpx2.Client, token: str, sleep: Callable[[float], None] = time.sleep) -> None:
         self._client = client
@@ -89,9 +96,17 @@ class ApiClient:
             task = ClaimIn.model_validate(self._post("/worker/v1/claim", None)).task
         except ValidationError as error:
             raise ServerAnswerRejected("claim: " + ", ".join(".".join(map(str, item["loc"])) or "тело" for item in error.errors())) from None
-        if task is None:
-            return None
-        return Task(task.task_id, task.url, task.region_code, task.store_host, task.parser_key, task.fetch_method, task.min_delay_ms, task.need_image)
+        return None if task is None else _task(task)
+
+    def claim_more(self, task_id: int, limit: int) -> list[Task]:
+        """Ещё до `limit` ждущих заданий магазина действующего задания `task_id` (пачка); сервер может дать меньше."""
+        try:
+            tasks = ClaimMoreIn.model_validate(self._post("/worker/v1/claim-more", {"task_id": task_id, "limit": limit})).tasks
+        except ValidationError as error:
+            raise ServerAnswerRejected("claim-more: " + ", ".join(".".join(map(str, item["loc"])) or "тело" for item in error.errors())) from None
+        if len(tasks) > limit:
+            raise ServerAnswerRejected(f"claim-more: {len(tasks)} заданий вместо не больше {limit}")
+        return [_task(task) for task in tasks]
 
     def heartbeat(self, task_id: int) -> None:
         self._post("/worker/v1/heartbeat", {"task_id": task_id})
@@ -138,6 +153,10 @@ class ApiClient:
             return json_module.loads(body)
         except ValueError:
             raise ServerAnswerRejected(f"{path}: не JSON") from None
+
+
+def _task(task: TaskIn) -> Task:
+    return Task(task.task_id, task.url, task.region_code, task.store_host, task.parser_key, task.fetch_method, task.min_delay_ms, task.need_image)
 
 
 def _read_limited(response: httpx2.Response, path: str) -> bytes:

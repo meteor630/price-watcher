@@ -777,6 +777,10 @@ class QueueRepository(Protocol):
     def claim(self, worker_id: int, now: datetime, lease_until: datetime) -> ClaimedTask | None:
         """Задание в аренду: самое срочное из магазинов, которые включены, не на паузе и не заняты другим заданием."""
         ...
+    def claim_more(self, worker_id: int, task_id: int, limit: int, now: datetime, lease_until: datetime) -> list[ClaimedTask] | None:
+        """До `limit` ждущих заданий того же магазина, что у действующего задания `task_id` этого worker (пачка);
+        None — такого задания у worker нет."""
+        ...
     def extend(self, worker_id: int, task_id: int, now: datetime, lease_until: datetime) -> bool:
         """Продлить аренду своего действующего задания; иначе False."""
         ...

@@ -161,3 +161,34 @@ def test_broken_counter_counts_as_exhausted(tmp_path: Path) -> None:
     counter.write_text("{not json", encoding="utf-8")
     with pytest.raises(DailyLimitReached):
         DailyTaskLimit(5, counter, lambda: NOW).ensure_room()
+
+
+
+def test_reserve_counts_batch_up_front_and_never_goes_past_limit(tmp_path: Path) -> None:
+    counter = tmp_path / "daily.json"
+    limit = DailyTaskLimit(10, counter, lambda: NOW)
+    limit.taken()
+
+    assert limit.reserve(5) == 5
+    assert limit.reserve(23) == 4  # влезает только остаток суток
+    assert limit.reserve(1) == 0
+    with pytest.raises(DailyLimitReached):
+        DailyTaskLimit(10, counter, lambda: NOW).ensure_room()
+
+
+def test_refund_returns_what_server_did_not_give(tmp_path: Path) -> None:
+    counter = tmp_path / "daily.json"
+    limit = DailyTaskLimit(10, counter, lambda: NOW)
+
+    assert limit.reserve(8) == 8
+    limit.refund(6)  # сервер дал только два
+    assert limit.reserve(100) == 8
+    limit.refund(0)
+    with pytest.raises(DailyLimitReached):
+        limit.ensure_room()
+
+
+def test_reserve_with_broken_counter_gives_nothing(tmp_path: Path) -> None:
+    counter = tmp_path / "daily.json"
+    counter.write_text("{not json", encoding="utf-8")
+    assert DailyTaskLimit(5, counter, lambda: NOW).reserve(3) == 0

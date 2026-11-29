@@ -82,3 +82,33 @@ def test_reset_preserves_other_open_profiles(tmp_path: Path, monkeypatch: Monkey
         assert fetcher.context("b") is second
     finally:
         fetcher.close()
+
+
+
+class EvaluatingTab:
+    """Вкладка, которая только запоминает скрипт и аргументы и отвечает как fetch() страницы."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, list]] = []
+
+    def evaluate(self, script: str, args: list) -> list:
+        self.calls.append((script, args))
+        return [200, '{"result": true}']
+
+
+def test_post_form_goes_only_to_path_of_open_page() -> None:
+    tab = EvaluatingTab()
+    page = browser.BrowserPage(None, "https://www.dns-shop.ru/product/x/", 200, "")  # type: ignore[arg-type]
+    opened = browser.OpenPage(page, tab)  # type: ignore[arg-type]
+
+    reply = opened.post_form("/ajax-state/product-buy/", {"data": "{}"}, {"x-requested-with": "XMLHttpRequest"})
+
+    assert reply == browser.JsonReply(200, '{"result": true}')
+    assert tab.calls[0][1][:3] == ["/ajax-state/product-buy/", {"data": "{}"}, {"x-requested-with": "XMLHttpRequest"}]
+    for foreign in ("https://evil.example/x", "//evil.example/x", "/\\evil.example/x", "ajax-state/", "/a b"):
+        try:
+            opened.post_form(foreign, {}, {})
+        except ValueError:
+            continue
+        raise AssertionError(f"POST ушёл бы на другой сайт: {foreign}")
+    assert len(tab.calls) == 1

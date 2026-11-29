@@ -1,4 +1,4 @@
-"""Протокол worker по HTTP (DEVELOPMENT_ARCHITECTURE.md, раздел 8): /worker/v1/claim, /heartbeat, /result, /image.
+"""Протокол worker по HTTP (DEVELOPMENT_ARCHITECTURE.md, раздел 8): /worker/v1/claim, /claim-more, /heartbeat, /result, /image.
 
 Только Authorization: Bearer с токеном worker; токены приложения и cookie сайта здесь не действуют.
 В контракт приложения (openapi/v1.yaml) не входит: это внутренний протокол сервера и worker.
@@ -16,7 +16,9 @@ from pricewatch.api.app_auth import bearer_token
 from pricewatch.api.context import client_ip, get_context
 from pricewatch.domain.errors import ErrorCode, PriceWatcherError
 from pricewatch.media.images import MAX_INPUT_BYTES
+from pricewatch.application.ports import ClaimedTask
 from pricewatch.application.worker_protocol import (
+    BATCH_MAX,
     DURATION_MAX_MS,
     PRICE_MAX,
     SITE_NAME_MAX,
@@ -24,6 +26,7 @@ from pricewatch.application.worker_protocol import (
     WorkerResult,
     attach_image,
     authenticate_worker,
+    claim_more_tasks,
     claim_task,
     extend_lease,
     submit_result,
@@ -56,6 +59,17 @@ class ClaimOut(BaseModel):
     task: TaskOut | None
 
 
+class ClaimMoreIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    task_id: TaskId
+    limit: Annotated[int, Field(ge=1, le=BATCH_MAX)]
+
+
+class ClaimMoreOut(BaseModel):
+    tasks: list[TaskOut]
+
+
 class HeartbeatIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -85,14 +99,21 @@ class ResultIn(BaseModel):
 def claim(request: Request, worker_id: int = Depends(current_worker)) -> ClaimOut:
     context = get_context(request)
     task = claim_task(context.unit_of_work(), worker_id, context.clock())
-    if task is None:
-        return ClaimOut(task=None)
-    return ClaimOut(
-        task=TaskOut(
-            task_id=task.task_id, url=task.url, region_code=task.region_code, store_host=task.store_host,
-            parser_key=task.parser_key, fetch_method=task.fetch_method, min_delay_ms=task.min_delay_ms,
-            lease_until=_utc(task.lease_until), need_image=task.need_image,
-        )
+    return ClaimOut(task=None if task is None else _task_out(task))
+
+
+@router.post("/claim-more")
+def claim_more(body: ClaimMoreIn, request: Request, worker_id: int = Depends(current_worker)) -> ClaimMoreOut:
+    context = get_context(request)
+    tasks = claim_more_tasks(context.unit_of_work(), worker_id, body.task_id, body.limit, context.clock())
+    return ClaimMoreOut(tasks=[_task_out(task) for task in tasks])
+
+
+def _task_out(task: ClaimedTask) -> TaskOut:
+    return TaskOut(
+        task_id=task.task_id, url=task.url, region_code=task.region_code, store_host=task.store_host,
+        parser_key=task.parser_key, fetch_method=task.fetch_method, min_delay_ms=task.min_delay_ms,
+        lease_until=_utc(task.lease_until), need_image=task.need_image,
     )
 
 

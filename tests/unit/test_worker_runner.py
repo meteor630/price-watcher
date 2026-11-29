@@ -44,12 +44,19 @@ class FakeClient:
         self.images: list[tuple[int, bytes]] = []
         self.image_error: Exception | None = None
         self.calls: list[str] = []
+        self.more: list[Task] | Exception = []
 
     def claim(self) -> Task | None:
         item = self.tasks.pop(0)
         if isinstance(item, Exception):
             raise item
         return item
+
+    def claim_more(self, task_id: int, limit: int) -> list[Task]:
+        self.calls.append(f"claim_more:{limit}")
+        if isinstance(self.more, Exception):
+            raise self.more
+        return self.more[:limit]
 
     def heartbeat(self, task_id: int) -> None:
         self.heartbeats.append(task_id)
@@ -71,10 +78,25 @@ PRODUCT = ParsedProduct("Лампа", 129_900, 119_900, Availability.IN_STOCK, "
 
 
 class FakeParsers:
-    def __init__(self, outcome: object = None, block: threading.Event | None = None) -> None:
+    def __init__(self, outcome: object = None, block: threading.Event | None = None, batch: int = 1, batch_outcome: object = None) -> None:
         self.outcome = outcome if outcome is not None else Parsed(PRODUCT, "browser")
         self.block = block
         self.calls: list[tuple] = []
+        self.batch = batch
+        # Список ответов пачки по ссылкам или исключение всей пачки; по умолчанию — все удачны.
+        self.batch_outcome = batch_outcome
+        self.batches: list[list[str]] = []
+
+    def batch_size(self, parser_key: str) -> int:
+        return self.batch
+
+    def parse_batch(self, parser_key: str, urls: list[str], region_code: str) -> list[Parsed | PriceWatcherError | None]:
+        self.batches.append(urls)
+        if isinstance(self.batch_outcome, BaseException):
+            raise self.batch_outcome
+        if self.batch_outcome is None:
+            return [Parsed(PRODUCT, None) for _ in urls]
+        return list(self.batch_outcome)[: len(urls)]  # type: ignore[call-overload]
 
     def parse(self, url: str, region_code: str, parser_key: str, store_host: str, fetch_method: str | None) -> Parsed:
         self.calls.append((url, region_code, parser_key, store_host, fetch_method))
@@ -111,12 +133,38 @@ class Clock:
         return False
 
 
+class Room:
+    """Суточный лимит: сколько заданий ещё можно взять."""
+
+    def __init__(self, left: int = 1000) -> None:
+        self.left = left
+        self.reserved: list[int] = []
+
+    def ensure_room(self) -> None:
+        return None
+
+    def taken(self) -> None:
+        return None
+
+    def reserve(self, wanted: int) -> int:
+        granted = min(wanted, self.left)
+        self.left -= granted
+        self.reserved.append(granted)
+        return granted
+
+    def refund(self, unused: int) -> None:
+        self.left += unused
+
+
 def runner(
     client: FakeClient, parsers: FakeParsers, clock: Clock | None = None, images: FakeImages | None = None, *,
-    gate: OpenGate | None = None, **kwargs: Any,
+    gate: OpenGate | None = None, limit: Room | None = None, **kwargs: Any,
 ) -> Runner:
     clock = clock or Clock()
-    return Runner(client, parsers, images or FakeImages(), gate=gate or OpenGate(), clock=clock, wait=clock.wait, jitter=lambda limit: 1000, **kwargs)
+    return Runner(
+        client, parsers, images or FakeImages(), gate=gate or OpenGate(), limit=limit or Room(), clock=clock, wait=clock.wait,
+        jitter=lambda limit: 1000, **kwargs,
+    )
 
 
 def test_success_result_payload() -> None:
@@ -181,7 +229,7 @@ def test_lease_is_kept_alive_during_long_check() -> None:
     release = threading.Event()
     client = FakeClient([task()])
     parsers = FakeParsers(block=release)
-    work = Runner(client, parsers, FakeImages(), gate=OpenGate(), heartbeat_every_s=0.01)
+    work = Runner(client, parsers, FakeImages(), gate=OpenGate(), limit=Room(), heartbeat_every_s=0.01)
 
     beaten = threading.Event()
     original = client.heartbeat
@@ -325,3 +373,141 @@ def test_backoff_has_upper_bound() -> None:
     for _ in range(8):
         work.process(client.claim())
     assert max(clock.waits) == BACKOFF_MAX_MS / 1000
+
+
+# --- пачка (часть А, срез А3) ---
+
+
+def dns_task(task_id: int, need_image: bool = False) -> Task:
+    return Task(task_id, f"https://www.dns-shop.ru/product/{task_id:016x}/", "spb", "dns-shop.ru", "dns", None, 5000, need_image)
+
+
+def test_batch_takes_more_tasks_and_sends_each_result() -> None:
+    client = FakeClient([])
+    client.more = [dns_task(2), dns_task(3)]
+    parsers = FakeParsers(batch=24)
+    limit = Room()
+
+    runner(client, parsers, limit=limit).process(dns_task(1))
+
+    assert limit.reserved == [23] and client.calls[0] == "claim_more:23"
+    assert limit.left == 1000 - 2  # засчитаны только два выданных задания, недоданные 21 вернулись
+    assert parsers.batches == [[dns_task(n).url for n in (1, 2, 3)]] and parsers.calls == []
+    assert [task_id for task_id, _ in client.results] == [1, 2, 3]
+    assert all(payload["status"] == "ok" and payload["price_minor"] == 129_900 for _, payload in client.results)
+
+
+def test_batch_respects_daily_limit() -> None:
+    client = FakeClient([])
+    client.more = [dns_task(2), dns_task(3)]
+    parsers = FakeParsers(batch=24)
+
+    runner(client, parsers, limit=Room(left=1)).process(dns_task(1))
+
+    assert client.calls[0] == "claim_more:1"
+    assert parsers.batches == [[dns_task(1).url, dns_task(2).url]]
+
+
+def test_no_room_means_no_claim_more() -> None:
+    client = FakeClient([])
+    parsers = FakeParsers(batch=24)
+
+    runner(client, parsers, limit=Room(left=0)).process(dns_task(1))
+
+    assert "claim_more:0" not in client.calls and not any(call.startswith("claim_more") for call in client.calls)
+    assert parsers.batches == [[dns_task(1).url]]
+
+
+def test_items_without_batch_answer_and_photo_tasks_go_one_by_one(caplog: pytest.LogCaptureFixture) -> None:
+    client = FakeClient([])
+    client.more = [dns_task(2), dns_task(3, need_image=True)]
+    error = PriceWatcherError(ErrorCode.LAYOUT_CHANGED)
+    parsers = FakeParsers(batch=24, batch_outcome=[Parsed(PRODUCT, None), None])
+    parsers.batch_outcome = [error, None]
+
+    with caplog.at_level(logging.WARNING):
+        runner(client, parsers).process(dns_task(1))
+
+    assert parsers.batches == [[dns_task(1).url, dns_task(2).url]]  # задание с фото — не в пачке
+    assert [call[0] for call in parsers.calls] == [dns_task(2).url, dns_task(3).url]
+    assert dict(client.results)[1]["status"] == "LAYOUT_CHANGED"
+    assert [task_id for task_id, _ in client.results] == [1, 2, 3]
+    assert "Часть пачки — проверка по одному через браузер" in caplog.text
+
+
+def test_failed_batch_falls_back_to_browser_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    client = FakeClient([])
+    client.more = [dns_task(2)]
+    parsers = FakeParsers(batch=24, batch_outcome=PriceWatcherError(ErrorCode.LAYOUT_CHANGED))
+
+    with caplog.at_level(logging.WARNING):
+        runner(client, parsers).process(dns_task(1))
+
+    assert [call[0] for call in parsers.calls] == [dns_task(1).url, dns_task(2).url]
+    assert [task_id for task_id, _ in client.results] == [1, 2]
+    assert "Пачка не удалась — проверка по одному через браузер" in caplog.text
+
+
+def test_refusal_during_fallback_stops_the_rest() -> None:
+    client = FakeClient([])
+    client.more = [dns_task(2), dns_task(3)]
+    parsers = FakeParsers(PriceWatcherError(ErrorCode.BLOCKED), batch=24, batch_outcome=PriceWatcherError(ErrorCode.BLOCKED))
+
+    runner(client, parsers).process(dns_task(1))
+
+    # Первая проверка по одной — отказ: остальные не трогаются, их аренда истечёт, магазин уже на паузе.
+    assert [call[0] for call in parsers.calls] == [dns_task(1).url]
+    assert client.results == [(1, {"status": "BLOCKED", "duration_ms": 0})]
+
+
+def test_gate_refusal_inside_batch_goes_to_server_without_parser() -> None:
+    client = FakeClient([])
+    client.more = [Task(2, "https://evil.example/p", "spb", "dns-shop.ru", "dns", None, 5000, False)]
+    parsers = FakeParsers(batch=24)
+
+    runner(client, parsers, gate=OpenGate({"evil.example": ErrorCode.DOMAIN_NOT_ALLOWED})).process(dns_task(1))
+
+    assert parsers.batches == [[dns_task(1).url]]
+    assert dict(client.results)[2]["status"] == "DOMAIN_NOT_ALLOWED"
+
+
+def test_batch_not_received_checks_the_task_alone() -> None:
+    client = FakeClient([])
+    client.more = ServerUnavailable("сеть")
+    parsers = FakeParsers(batch=24)
+
+    runner(client, parsers).process(dns_task(1))
+
+    assert parsers.batches == [[dns_task(1).url]]
+    assert [task_id for task_id, _ in client.results] == [1]
+
+
+def test_task_with_photo_never_starts_a_batch() -> None:
+    client = FakeClient([])
+    parsers = FakeParsers(batch=24)
+
+    runner(client, parsers).process(dns_task(1, need_image=True))
+
+    assert parsers.batches == [] and not any(call.startswith("claim_more") for call in client.calls)
+    assert [call[0] for call in parsers.calls] == [dns_task(1).url]
+
+
+def test_batch_keeps_leases_of_all_its_tasks_while_checking() -> None:
+    release = threading.Event()
+    client = FakeClient([])
+    client.more = [dns_task(2), dns_task(3)]
+
+    class SlowBatch(FakeParsers):
+        def parse_batch(self, parser_key: str, urls: list[str], region_code: str) -> list[Parsed | PriceWatcherError | None]:
+            release.wait(5)
+            return super().parse_batch(parser_key, urls, region_code)
+
+    work = Runner(client, SlowBatch(batch=24), FakeImages(), gate=OpenGate(), limit=Room(), heartbeat_every_s=0.01)
+    worker = threading.Thread(target=work.process, args=(dns_task(1),))
+    worker.start()
+    while not {1, 2, 3} <= set(client.heartbeats):
+        threading.Event().wait(0.01)
+    release.set()
+    worker.join(5)
+
+    assert [task_id for task_id, _ in client.results] == [1, 2, 3]

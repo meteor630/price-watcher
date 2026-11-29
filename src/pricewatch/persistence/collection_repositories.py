@@ -8,6 +8,7 @@
 from datetime import datetime
 
 from collections.abc import Sequence
+from typing import Any
 
 from sqlalchemy import BigInteger, Connection, DateTime, Row, Select, Table, Update, exists, func, literal, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -379,6 +380,22 @@ class SqlObservationRepository:
         ).scalar_one_or_none()
 
 
+def _claimable(now: datetime) -> Select[Any]:
+    """Ждущие задания включённых магазинов не на паузе — самые срочные первыми."""
+    return (
+        select(check_tasks.c.id, check_tasks.c.run_id, tracked_links.c.id.label("link_id"), tracked_links.c.normalized_url,
+               tracked_links.c.region_code, tracked_links.c.image_path, stores.c.canonical_host, stores.c.parser_key, stores.c.fetch_method,
+               stores.c.min_delay_ms)
+        .select_from(check_tasks.join(tracked_links, tracked_links.c.id == check_tasks.c.tracked_link_id).join(stores, stores.c.id == tracked_links.c.store_id))
+        .where(
+            check_tasks.c.status == "queued",
+            stores.c.enabled.is_(True),
+            (stores.c.paused_until.is_(None)) | (stores.c.paused_until <= now),
+        )
+        .order_by(check_tasks.c.priority.desc(), check_tasks.c.id)
+    )
+
+
 class SqlQueueRepository:
     def __init__(self, connection: Connection) -> None:
         self.connection = connection
@@ -414,34 +431,48 @@ class SqlQueueRepository:
             .select_from(busy.join(busy_link, busy_link.c.id == busy.c.tracked_link_id))
             .where(busy.c.status == "leased", busy.c.lease_until > now, busy_link.c.store_id == stores.c.id)
         )
-        row = self.connection.execute(
-            select(check_tasks.c.id, check_tasks.c.run_id, tracked_links.c.id.label("link_id"), tracked_links.c.normalized_url,
-                   tracked_links.c.region_code, tracked_links.c.image_path, stores.c.canonical_host, stores.c.parser_key, stores.c.fetch_method,
-                   stores.c.min_delay_ms)
-            .select_from(check_tasks.join(tracked_links, tracked_links.c.id == check_tasks.c.tracked_link_id).join(stores, stores.c.id == tracked_links.c.store_id))
-            .where(
-                check_tasks.c.status == "queued",
-                stores.c.enabled.is_(True),
-                (stores.c.paused_until.is_(None)) | (stores.c.paused_until <= now),
-                ~store_busy,
-            )
-            .order_by(check_tasks.c.priority.desc(), check_tasks.c.id)
+        rows = self.connection.execute(
+            _claimable(now)
+            .where(~store_busy)
             .limit(1)
             # Блокируется и магазин: второй worker в это время пропустит его задания, а не возьмёт второе.
             .with_for_update(skip_locked=True, of=[check_tasks, stores])
-        ).one_or_none()
-        if row is None:
+        ).all()
+        claimed = self._lease(rows, worker_id, now, lease_until)
+        return claimed[0] if claimed else None
+
+    def claim_more(self, worker_id: int, task_id: int, limit: int, now: datetime, lease_until: datetime) -> list[ClaimedTask] | None:
+        held = self.connection.execute(
+            select(tracked_links.c.store_id)
+            .select_from(check_tasks.join(tracked_links, tracked_links.c.id == check_tasks.c.tracked_link_id))
+            .where(check_tasks.c.id == task_id, check_tasks.c.worker_id == worker_id, check_tasks.c.status == "leased", check_tasks.c.lease_until > now)
+        ).scalar_one_or_none()
+        if held is None:
             return None
+        # Магазин уже занят этим worker (его задание в аренде), поэтому другой worker задания этого магазина не возьмёт.
+        rows = self.connection.execute(
+            _claimable(now).where(stores.c.id == held).limit(limit).with_for_update(skip_locked=True, of=check_tasks)
+        ).all()
+        return self._lease(rows, worker_id, now, lease_until)
+
+    def _lease(self, rows: Sequence[Row[Any]], worker_id: int, now: datetime, lease_until: datetime) -> list[ClaimedTask]:
+        if not rows:
+            return []
         self.connection.execute(
             update(check_tasks)
-            .where(check_tasks.c.id == row.id)
+            .where(check_tasks.c.id.in_([row.id for row in rows]))
             .values(status="leased", worker_id=worker_id, lease_until=lease_until, heartbeat_at=now, attempt=check_tasks.c.attempt + 1)
         )
         self.connection.execute(
-            update(parse_runs).where(parse_runs.c.id == row.run_id, parse_runs.c.status == "queued").values(status="running", started_at=now)
+            update(parse_runs)
+            .where(parse_runs.c.id.in_({row.run_id for row in rows}), parse_runs.c.status == "queued")
+            .values(status="running", started_at=now)
         )
-        return ClaimedTask(row.id, row.link_id, row.normalized_url, row.region_code, row.canonical_host, row.parser_key,
-                           row.fetch_method, row.min_delay_ms, lease_until, row.image_path is None)
+        return [
+            ClaimedTask(row.id, row.link_id, row.normalized_url, row.region_code, row.canonical_host, row.parser_key,
+                        row.fetch_method, row.min_delay_ms, lease_until, row.image_path is None)
+            for row in rows
+        ]
 
     def extend(self, worker_id: int, task_id: int, now: datetime, lease_until: datetime) -> bool:
         updated = self.connection.execute(

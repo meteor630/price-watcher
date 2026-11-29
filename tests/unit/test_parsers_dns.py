@@ -17,9 +17,11 @@ import pytest
 
 from pricewatch.domain.errors import ErrorCode, PriceWatcherError
 from pricewatch.domain.pricing import Availability
-from pricewatch.parsers.browser import BrowserPage, CapturedJson
+from pricewatch.parsers.browser import BrowserPage, CapturedJson, JsonReply
 from pricewatch.parsers.contract import ParsedProduct
-from pricewatch.parsers.stores.dns import AVAILS_PATH, BUY_PATH, MICRODATA_PATH, DnsParser, canonical_url, selected_city
+from pricewatch.parsers.stores.dns import (
+    AVAILS_PATH, BATCH_SIZE, BUY_PATH, MICRODATA_PATH, DnsParser, ProductIds, canonical_url, code_of, selected_city,
+)
 from pricewatch.parsers.urls import NormalizedUrl, normalize_url
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "stores" / "dns"
@@ -216,3 +218,185 @@ def test_address_without_product_is_invalid(raw: str) -> None:
         canonical_url(normalize_url(raw))
 
     assert caught.value.code is ErrorCode.INVALID_URL
+
+
+# --- пачка (часть А, срез А3): GUID из обычной проверки, цены и наличие одним заходом ---
+
+GUIDS = {
+    "in_stock": "941bee59-1c43-11f1-9411-0050569d5825",
+    "delivery_only": "d1e6f9e5-8f48-11ef-9288-0050569d5825",
+    "unavailable": "0b6fcc08-ca91-11f0-93be-0050569d9cb8",
+}
+BATCH_HTML = PAGE_HTML.replace(
+    "<head>", '<head><meta name="csrf-token" content="Q2SrF_token-1==">'
+).replace(
+    "</script>",
+    'AjaxState.register([[{"type":"product-buy","hash":"' + "a1" * 20 + '","js":"x"},[]],'
+    '[{"type":"avails-container","hash":"' + "b2" * 20 + '","js":"x"},[]]]);</script>',
+)
+
+
+def url_of(case: str) -> NormalizedUrl:
+    return normalize_url(f"https://www.dns-shop.ru/product/{code_of(GUIDS[case])}/x/")
+
+
+def batch_reply(part: str, prefix: str, cases: list[str | None]) -> str:
+    """Ответ пачки, собранный из настоящих ответов по одному товару: контейнер as-<prefix><номер>."""
+    states = []
+    for index, case in enumerate(cases):
+        if case is not None:
+            state = copy.deepcopy(sample(case, part)["data"]["states"][0])
+            state["id"] = f"as-{prefix}{index}"
+            states.append(state)
+    return json.dumps({"result": True, "data": {"states": states}}, ensure_ascii=False)
+
+
+class FakeOpened:
+    def __init__(self, browser: "BatchBrowser") -> None:
+        self.browser = browser
+        captured = [CapturedJson(ORIGIN + BUY_PATH, "{}", {})] if browser.buy_captured else []
+        self.page = BrowserPage(browser.url, browser.url.url, 200, browser.html, captured)
+
+    def __enter__(self) -> "FakeOpened":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def post_form(self, path: str, form: dict[str, str], headers: dict[str, str]) -> JsonReply:
+        self.browser.posts.append((path, json.loads(form["data"]), headers))
+        return self.browser.replies[path]
+
+
+class BatchBrowser:
+    def __init__(self, replies: dict[str, JsonReply], html: str = BATCH_HTML, buy_captured: bool = True) -> None:
+        self.replies = replies
+        self.html = html
+        self.buy_captured = buy_captured
+        self.posts: list[tuple[str, dict, dict[str, str]]] = []
+        self.opened: list[str] = []
+
+    def open(self, url: NormalizedUrl, store_key: str, ready, timeout_s: float = 25.0, probe_js=None) -> FakeOpened:  # type: ignore[no-untyped-def]
+        self.opened.append(url.url)
+        self.url = url
+        return FakeOpened(self)
+
+
+def known_ids(*cases: str) -> ProductIds:
+    ids = ProductIds(None)
+    for case in cases:
+        ids.remember(code_of(GUIDS[case]), GUIDS[case])
+    return ids
+
+
+def test_batch_prices_and_stock_for_known_products() -> None:
+    cases = ["in_stock", "delivery_only", "unavailable"]
+    browser = BatchBrowser({
+        BUY_PATH: JsonReply(200, batch_reply("product_buy", "p", cases)),
+        AVAILS_PATH: JsonReply(200, batch_reply("avails", "a", cases)),
+    })
+
+    results = DnsParser(browser, known_ids(*cases)).parse_batch([url_of(case) for case in cases], "spb")  # type: ignore[arg-type]
+
+    assert [(r.price_minor, r.availability) for r in results] == [  # type: ignore[union-attr]
+        (679_900, Availability.IN_STOCK), (3_179_900, Availability.IN_STOCK), (None, Availability.OUT_OF_STOCK),
+    ]
+    assert results[0].title == "Корпус LIAN LI O11 Vision-M [G99.O11VMW.R0] белый" and results[0].site_name == "DNS"  # type: ignore[union-attr]
+    assert len(browser.opened) == 1  # одна страница на всю пачку
+    (buy_path, buy, headers), (avails_path, avails, _) = browser.posts
+    assert (buy_path, avails_path) == (BUY_PATH, AVAILS_PATH)
+    assert buy["hash"] == "a1" * 20 and avails["hash"] == "b2" * 20 and headers["x-csrf-token"] == "Q2SrF_token-1=="
+    assert [c["data"]["id"] for c in buy["containers"]] == [GUIDS[case] for case in cases]
+    assert [c["data"]["id"] for c in avails["containers"]] == [GUIDS[case] for case in cases]
+
+
+def test_batch_unknown_guid_or_missing_answer_goes_one_by_one() -> None:
+    browser = BatchBrowser({
+        BUY_PATH: JsonReply(200, batch_reply("product_buy", "p", ["in_stock", None])),
+        AVAILS_PATH: JsonReply(200, batch_reply("avails", "a", ["in_stock", "delivery_only"])),
+    })
+    urls = [url_of("in_stock"), url_of("delivery_only"), url_of("unavailable")]
+
+    results = DnsParser(browser, known_ids("in_stock", "delivery_only")).parse_batch(urls, "spb")  # type: ignore[arg-type]
+
+    assert isinstance(results[0], ParsedProduct) and results[1:] == [None, None]
+    assert [c["data"]["id"] for c in browser.posts[0][1]["containers"]] == [GUIDS["in_stock"], GUIDS["delivery_only"]]
+
+
+def test_batch_without_known_guids_opens_nothing() -> None:
+    browser = BatchBrowser({})
+
+    assert DnsParser(browser).parse_batch([url_of("in_stock")], "spb") == [None]  # type: ignore[arg-type]
+    assert browser.opened == []
+
+
+def test_answer_for_another_product_is_not_trusted() -> None:
+    browser = BatchBrowser({
+        BUY_PATH: JsonReply(200, batch_reply("product_buy", "p", ["delivery_only"])),
+        AVAILS_PATH: JsonReply(200, batch_reply("avails", "a", ["in_stock"])),
+    })
+
+    assert DnsParser(browser, known_ids("in_stock")).parse_batch([url_of("in_stock")], "spb") == [None]  # type: ignore[arg-type]
+
+
+def test_broken_price_of_one_product_is_its_own_error() -> None:
+    reply = json.loads(batch_reply("product_buy", "p", ["in_stock", "delivery_only"]))
+    reply["data"]["states"][1]["data"]["price"] = {"current": "много"}
+    browser = BatchBrowser({
+        BUY_PATH: JsonReply(200, json.dumps(reply, ensure_ascii=False)),
+        AVAILS_PATH: JsonReply(200, batch_reply("avails", "a", ["in_stock", "delivery_only"])),
+    })
+
+    results = DnsParser(browser, known_ids("in_stock", "delivery_only")).parse_batch([url_of("in_stock"), url_of("delivery_only")], "spb")  # type: ignore[arg-type]
+
+    assert isinstance(results[0], ParsedProduct)
+    assert isinstance(results[1], PriceWatcherError) and results[1].code is ErrorCode.LAYOUT_CHANGED
+
+
+@pytest.mark.parametrize(
+    ("replies", "html", "captured", "code"),
+    [
+        ({BUY_PATH: JsonReply(403, "")}, BATCH_HTML, True, ErrorCode.BLOCKED),
+        ({BUY_PATH: JsonReply(200, "<html>")}, BATCH_HTML, True, ErrorCode.LAYOUT_CHANGED),
+        ({BUY_PATH: JsonReply(200, None)}, BATCH_HTML, True, ErrorCode.LAYOUT_CHANGED),  # ответ больше предела
+        ({}, PAGE_HTML, True, ErrorCode.LAYOUT_CHANGED),  # на странице нет hash и CSRF
+        ({}, BATCH_HTML.replace(SPB, "30b7c1f3-03fb-11dc-95ee-00151716f9f5"), True, ErrorCode.REGION_MISMATCH),
+        ({}, "<html><title>Qrator</title></html>", False, ErrorCode.BLOCKED),  # заглушка защиты вместо карточки
+        ({}, "<html><h1>Карточка</h1></html>", False, ErrorCode.LAYOUT_CHANGED),  # страница без блока «Купить»
+    ],
+)
+def test_whole_batch_failure_is_raised(replies: dict[str, JsonReply], html: str, captured: bool, code: ErrorCode) -> None:
+    browser = BatchBrowser(replies, html, captured)
+    with pytest.raises(PriceWatcherError) as caught:
+        DnsParser(browser, known_ids("in_stock")).parse_batch([url_of("in_stock")], "spb")  # type: ignore[arg-type]
+    assert caught.value.code is code
+
+
+def test_batch_size_is_limited() -> None:
+    with pytest.raises(ValueError):
+        DnsParser(BatchBrowser({})).parse_batch([url_of("in_stock")] * (BATCH_SIZE + 1), "spb")  # type: ignore[arg-type]
+
+
+def test_regular_check_remembers_guid_in_file(tmp_path: Path) -> None:
+    path = tmp_path / "dns-products.json"
+
+    DnsParser(FakeBrowser(), ProductIds(path)).parse(normalize_url(URL), "spb")  # type: ignore[arg-type]
+
+    assert ProductIds(path).get("941bee591c43d582") == GUIDS["in_stock"]  # переживает перезапуск worker
+
+
+def test_guid_that_does_not_match_code_is_not_remembered(tmp_path: Path) -> None:
+    ids = ProductIds(tmp_path / "ids.json")
+    ids.remember("941bee591c43d582", GUIDS["delivery_only"])
+    assert ids.get("941bee591c43d582") is None and not (tmp_path / "ids.json").exists()
+
+
+def test_broken_guid_file_is_logged_and_ignored(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    path = tmp_path / "ids.json"
+    path.write_text("{oops", encoding="utf-8")
+    forged = tmp_path / "forged.json"
+    forged.write_text(json.dumps({"941bee591c43d582": GUIDS["delivery_only"]}), encoding="utf-8")
+
+    assert ProductIds(path).get("941bee591c43d582") is None
+    assert "Файл GUID товаров DNS не читается" in caplog.text
+    assert ProductIds(forged).get("941bee591c43d582") is None  # запись не сходится с кодом — не читается

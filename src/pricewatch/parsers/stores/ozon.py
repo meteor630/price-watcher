@@ -10,14 +10,28 @@
 там миниатюра, последняя цена серым и название товара. Название и фото берутся из виджета,
 а не из страницы поиска (её заголовок — поисковый запрос, фото — логотип Ozon); цена — пустая.
 Ссылка из поиска или каталога с `product_id` ведёт на карточку этого товара.
+
+Пачка (часть А, срез А6; подход «браузер — за cookies, дальше JSON» — у github.com/prog-time/grex, лицензии нет,
+код не брался; похожий запрос к composer-api — github.com/Vladimir-Human/ru-marketplace-mcp, MIT): браузер открывает
+одну карточку (проходит защиту, город подтверждается как обычно), а данные остальных товаров пачки приходят из
+неё же запросами JSON страницы `/api/entrypoint-api.bx/page/json/v2?url=/product/…` — тем же, которым сайт
+грузит карточки. Cookies из браузера не выходят. Между запросами — пауза JSON_PAUSE_S. В ответе: виджет `webPrice`
+с теми же ценами (`price` — «С другими банками», `cardPrice` — «С банками»), `webProductHeading` — название,
+`webAddToCart` — наличие, `location` — город; закончившийся товар — страница поиска с `webOutOfStock` и `product_id`.
+Ответ не про этот товар или не в ожидаемом виде — обычная проверка через браузер (откат пишет в журнал Runner);
+отказ защиты посреди пачки — оставшиеся товары тоже идут обычным путём. Фото — только при обычной проверке.
 """
 
 import html as html_entities
+import json
 import re
+import threading
+from collections.abc import Callable
+from typing import Any
 
 from pricewatch.domain.errors import ErrorCode, PriceWatcherError
 from pricewatch.domain.pricing import Availability
-from pricewatch.parsers.browser import BrowserPage, StoreBrowser, looks_blocked
+from pricewatch.parsers.browser import BrowserPage, OpenPage, StoreBrowser, looks_blocked
 from pricewatch.parsers.contract import IMAGE_URL_MAX, TITLE_MAX, ParsedProduct
 from pricewatch.parsers.prices import structured_price
 from pricewatch.parsers.urls import NormalizedUrl, normalize_url
@@ -38,14 +52,22 @@ AMOUNT = re.compile(r"^(\d{1,3}(?:[    ]\d{3})*|\d+)(?:[.,]\d{1,2})?\s*₽$
 OTHER_BANKS = "другими банками"
 H1 = re.compile(r"<h1[^>]*>(.*?)</h1>", re.S)
 META = re.compile(r'<meta[^>]+property="(og:[a-z_]+)"[^>]+content="([^"]*)"')
+BATCH_SIZE = 12
+JSON_PAUSE_S = 2.0
+PAGE_JSON = "https://www.ozon.ru/api/entrypoint-api.bx/page/json/v2?url="
+REFUSED = frozenset({401, 403, 429, 498, 503})
 
 
 class OzonParser:
     key = KEY
     hosts = frozenset({"ozon.ru"})
 
-    def __init__(self, browser: StoreBrowser) -> None:
+    batch_size = BATCH_SIZE
+
+    def __init__(self, browser: StoreBrowser, wait: Callable[[float], object] | None = None) -> None:
         self._browser = browser
+        # Пауза между запросами JSON пачки; worker передаёт ожидание, которое прерывается его остановкой.
+        self._wait = wait or threading.Event().wait
 
     def parse(self, url: NormalizedUrl, region_code: str) -> ParsedProduct:
         city = REGION_CITIES.get(region_code)
@@ -60,6 +82,31 @@ class OzonParser:
         on_card = "/product/" in page.final_url.split("?", 1)[0]
         return product_from_page(page.html, region_code, on_card=on_card)
 
+    def parse_batch(self, urls: list[NormalizedUrl], region_code: str) -> list[ParsedProduct | PriceWatcherError | None]:
+        """Пачка: одна карточка в браузере, остальные — JSON страницы. None — проверить обычным путём.
+        Ошибка всей пачки (защита, город, вид страницы) поднимается PriceWatcherError."""
+        if len(urls) > BATCH_SIZE:
+            raise ValueError("пачка Ozon — не больше BATCH_SIZE товаров")
+        city = REGION_CITIES.get(region_code)
+        if city is None:
+            raise PriceWatcherError(ErrorCode.REGION_MISMATCH, {"region": region_code})
+        pages = [canonical_url(url) for url in urls]
+        results: list[ParsedProduct | PriceWatcherError | None] = [None] * len(urls)
+        with self._browser.open(pages[0], KEY, _loaded) as opened:
+            if not _loaded(opened.page):
+                raise PriceWatcherError(ErrorCode.BLOCKED if looks_blocked(opened.page) else ErrorCode.LAYOUT_CHANGED)
+            page_city = selected_city(opened.page.html)
+            if page_city != city:
+                raise PriceWatcherError(ErrorCode.REGION_MISMATCH, {"city": page_city})
+            for index, page in enumerate(pages):
+                if index:
+                    self._wait(JSON_PAUSE_S)
+                reply = _page_json(opened, page)
+                if reply is REFUSED_REPLY:
+                    break  # защита заметила: остальные — обычным путём, Runner остановит пачку при отказе
+                results[index] = product_from_json(reply, sku_of(page), city, region_code)
+        return results
+
 
 def canonical_url(url: NormalizedUrl) -> NormalizedUrl:
     """Адрес карточки без параметров: /product/<название>-<артикул>/ или /product/<артикул>/ из product_id."""
@@ -73,6 +120,94 @@ def canonical_url(url: NormalizedUrl) -> NormalizedUrl:
     raise PriceWatcherError(ErrorCode.INVALID_URL)
 
 
+def sku_of(page_url: NormalizedUrl) -> str:
+    match = PRODUCT_PATH.match(page_url.url.split(page_url.host, 1)[1])
+    if match is None:
+        raise PriceWatcherError(ErrorCode.INVALID_URL)
+    return match.group(1)
+
+
+REFUSED_REPLY: Any = object()
+
+
+def _page_json(opened: OpenPage, page_url: NormalizedUrl) -> Any:
+    """JSON страницы товара изнутри открытой карточки; REFUSED_REPLY — защита отказала, None — ответ негодный."""
+    reply = opened.fetch_json([normalize_url(PAGE_JSON + page_url.url.split(page_url.host, 1)[1])])[0]
+    if reply.status in REFUSED:
+        return REFUSED_REPLY
+    if reply.status != 200 or reply.body is None:
+        return None
+    try:
+        return json.loads(reply.body, parse_float=lambda text: text)
+    except ValueError:
+        return None
+
+
+def product_from_json(data: Any, sku: str, city: str, region_code: str) -> ParsedProduct | PriceWatcherError | None:
+    """Товар из JSON страницы; None — ответ не про этот товар или не в ожидаемом виде (тогда — обычная проверка)."""
+    if not isinstance(data, dict) or not isinstance(data.get("widgetStates"), dict) or not isinstance(data.get("pageInfo"), dict):
+        return None
+    current = (data.get("location") or {}).get("current") if isinstance(data.get("location"), dict) else None
+    page_city = current.get("city") if isinstance(current, dict) else None
+    if page_city != city:
+        return PriceWatcherError(ErrorCode.REGION_MISMATCH, {"city": page_city})
+    states = data["widgetStates"]
+    page_url = data["pageInfo"].get("url")
+    page_type = data["pageInfo"].get("pageType")
+    if not isinstance(page_url, str):
+        return None
+    if page_type == "search":
+        widget = _widget(states, "webOutOfStock")
+        asked = PRODUCT_ID_PARAM.search(page_url)
+        if widget is None or asked is None or asked.group(1) != sku:
+            return None
+        text = widget.get("text")
+        title = _clean_title(text.get("text") if isinstance(text, dict) else None)
+        return ParsedProduct(title, None, None, Availability.OUT_OF_STOCK, None, region_code, site_name="Ozon")
+    match = PRODUCT_PATH.match(page_url)
+    if page_type != "pdp" or match is None or match.group(1) != sku:
+        return None
+    price = _widget(states, "webPrice")
+    if price is None or price.get("isAvailable") is not True:
+        return None
+    try:
+        regular = _amount(price.get("price"))
+        card = _amount(price.get("cardPrice")) if price.get("cardPrice") is not None else None
+    except PriceWatcherError as error:
+        return error
+    if card is not None and card >= regular:
+        card = None
+    heading = _widget(states, "webProductHeading")
+    title = _clean_title(heading.get("title") if heading is not None else None)
+    availability = Availability.IN_STOCK if _widget(states, "webAddToCart") is not None else Availability.UNKNOWN
+    return ParsedProduct(title, regular, card, availability, None, region_code, site_name="Ozon")
+
+
+def _widget(states: dict[str, Any], name: str) -> dict[str, Any] | None:
+    """Состояние виджета по имени: ключи вида «webPrice-3121879-default-1», значение — JSON строкой."""
+    for key, value in states.items():
+        if key.split("-", 1)[0] == name and isinstance(value, str):
+            try:
+                state = json.loads(value, parse_float=lambda text: text)
+            except ValueError:
+                return None
+            return state if isinstance(state, dict) else None
+    return None
+
+
+def _clean_title(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    return " ".join(raw.split())[:TITLE_MAX] or None
+
+
+def _amount(text: Any) -> int:
+    token = " ".join(text.split()) if isinstance(text, str) else ""
+    if AMOUNT.match(token) is None:
+        raise PriceWatcherError(ErrorCode.LAYOUT_CHANGED, {"reason": "price_format"})
+    return structured_price(token.removesuffix("₽").strip())
+
+
 def selected_city(html: str) -> str:
     match = LOCATION_CITY.search(html)
     if match is None:
@@ -81,7 +216,11 @@ def selected_city(html: str) -> str:
 
 
 def price_pairs(html: str) -> list[tuple[int, str]]:
-    """Суммы виджета цены по порядку и подпись после каждой (пустая, если подписи нет)."""
+    """Цены виджета по порядку и подпись каждой (пустая, если подписи нет).
+
+    Суммы идут группами «цена [зачёркнутая цена] — подпись»: подпись относится к первой сумме группы, остальные
+    суммы группы — зачёркнутые и в результат не попадают (с 13.10.2026 Ozon ставит зачёркнутую цену перед подписью
+    «С другими банками»)."""
     start = html.find(PRICE_WIDGET)
     if start < 0:
         return []
@@ -89,12 +228,14 @@ def price_pairs(html: str) -> list[tuple[int, str]]:
     tokens = [" ".join(html_entities.unescape(piece).split()) for piece in TAG.split(html[start: end if end > 0 else None])]
     tokens = [token for token in tokens if token]
     pairs: list[tuple[int, str]] = []
-    for index, token in enumerate(tokens):
-        match = AMOUNT.match(token)
-        if match is None:
+    group: list[str] = []
+    for token in [*tokens, ""]:
+        if AMOUNT.match(token):
+            group.append(token)
             continue
-        label = tokens[index + 1] if index + 1 < len(tokens) and not AMOUNT.match(tokens[index + 1]) else ""
-        pairs.append((structured_price(token.removesuffix("₽").strip()), label))
+        if group:
+            pairs.append((structured_price(group[0].removesuffix("₽").strip()), token))
+            group = []
     return pairs
 
 

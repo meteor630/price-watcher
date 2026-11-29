@@ -12,6 +12,7 @@ from pricewatch.application.worker_protocol import (
     LEASE,
     WorkerResult,
     authenticate_worker,
+    claim_more_tasks,
     claim_task,
     create_worker,
     extend_lease,
@@ -189,6 +190,75 @@ def test_urgent_task_first(engine: Engine) -> None:
         db.execute(text("UPDATE check_tasks SET priority = 0 WHERE id = :t"), {"t": first.task_id})
 
     assert claim_task(uow(engine), worker_id, NOW).task_id == urgent.task_id  # type: ignore[union-attr]
+
+
+# --- пачка заданий одного магазина (часть А, срез А3) ---
+
+
+def retire_store(engine: Engine, held_store: int) -> None:
+    """Оставшиеся задания магазина теста больше никому не выдаются: следующие тесты их не увидят."""
+    with engine.begin() as db:
+        db.execute(text("UPDATE stores SET enabled = false WHERE id = :s"), {"s": held_store})
+
+
+def test_claim_more_gives_waiting_tasks_of_the_same_store_most_urgent_first(engine: Engine) -> None:
+    worker_id = worker(engine)
+    drain(engine, worker_id)
+    host = f"shop-{uuid.uuid4().hex[:8]}.example"
+    first, second, third, fourth = (add(engine, host) for _ in range(4))
+    other_store = add(engine)
+    with engine.begin() as db:
+        db.execute(text("UPDATE check_tasks SET priority = 0 WHERE id IN (:a, :b)"), {"a": second.task_id, "b": third.task_id})
+        db.execute(text("UPDATE check_tasks SET priority = 0 WHERE id = :t"), {"t": other_store.task_id})
+    held = claim_task(uow(engine), worker_id, NOW)
+    assert held is not None and held.task_id == first.task_id
+
+    more = claim_more_tasks(uow(engine), worker_id, held.task_id, 2, NOW)
+
+    assert [task.task_id for task in more] == [fourth.task_id, second.task_id]  # срочное первым, затем по порядку
+    assert all(task.store_host == host and task.lease_until == NOW + LEASE for task in more)
+    assert query(engine, "SELECT status, worker_id FROM check_tasks WHERE id = :t", t=fourth.task_id) == [("leased", worker_id)]
+    assert query(engine, "SELECT status FROM check_tasks WHERE id = :t", t=other_store.task_id) == [("queued",)]
+    assert [task.task_id for task in claim_more_tasks(uow(engine), worker_id, held.task_id, 100, NOW)] == [third.task_id]
+    assert claim_more_tasks(uow(engine), worker_id, held.task_id, 100, NOW) == []
+    retire_store(engine, held_store=first.store_id)
+
+
+def test_claim_more_respects_pause_and_limit_bounds(engine: Engine) -> None:
+    worker_id = worker(engine)
+    drain(engine, worker_id)
+    host = f"shop-{uuid.uuid4().hex[:8]}.example"
+    held_link, waiting = add(engine, host), add(engine, host)
+    held = claim_task(uow(engine), worker_id, NOW)
+    assert held is not None and held.task_id == held_link.task_id
+    with engine.begin() as db:
+        db.execute(text("UPDATE stores SET paused_until = :t, pause_reason = 'BLOCKED', pause_level = 1 WHERE id = :s"), {"t": NOW + timedelta(minutes=15), "s": waiting.store_id})
+
+    assert claim_more_tasks(uow(engine), worker_id, held.task_id, 5, NOW) == []
+    for limit in (0, 101):
+        with pytest.raises(PriceWatcherError) as error:
+            claim_more_tasks(uow(engine), worker_id, held.task_id, limit, NOW)
+        assert error.value.code is ErrorCode.VALIDATION_ERROR
+    retire_store(engine, held_store=waiting.store_id)
+
+
+def test_claim_more_needs_own_live_task(engine: Engine) -> None:
+    worker_id, stranger = worker(engine), worker(engine)
+    drain(engine, worker_id)
+    host = f"shop-{uuid.uuid4().hex[:8]}.example"
+    held_link = add(engine, host)
+    add(engine, host)
+    held = claim_task(uow(engine), worker_id, NOW)
+    assert held is not None
+
+    for who, when in ((stranger, NOW), (worker_id, NOW + LEASE + timedelta(seconds=1))):
+        with pytest.raises(PriceWatcherError) as error:
+            claim_more_tasks(uow(engine), who, held.task_id, 5, when)
+        assert error.value.code is ErrorCode.NOT_FOUND
+    submit_result(uow(engine), worker_id, held.task_id, OK, NOW)
+    with pytest.raises(PriceWatcherError):
+        claim_more_tasks(uow(engine), worker_id, held.task_id, 5, NOW)  # задание закрыто — пачку к нему не взять
+    retire_store(engine, held_store=held_link.store_id)
 
 
 def test_heartbeat_extends_lease_only_for_own_live_task(engine: Engine) -> None:
