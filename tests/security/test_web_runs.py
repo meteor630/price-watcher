@@ -115,7 +115,7 @@ def test_finished_run_shows_facts_and_errors_panel_lists_own_items_with_reason(c
     errors = client.get("/web/dashboard/errors").text
 
     assert "Последняя проверка" in home and "6 октября, 15:00" in home
-    assert "проверено 1 из 3" in home and "2 ошибки — какие?" in home and "заняла 2 мин" in home
+    assert "проверено 1 из 3" in home and "1 ошибка — какие?" in home and "заняла 2 мин" in home  # своя, чужая не считается
     assert 'id="run-errors"' in home and "Не удалось проверить" in home and 'href="/web/#run-errors"' in home
     assert "Магазин не ответил вовремя. Проверка повторится позже." in errors
     assert errors.count('data-error-code="TIMEOUT"') == 1 and "BLOCKED" not in errors
@@ -132,8 +132,28 @@ def test_without_own_errors_there_is_no_errors_panel(client: TestClient, engine:
 
     home = client.get("/web/").text
 
-    assert 'id="run-errors"' not in home
-    assert "2 ошибки в товарах других пользователей" in home and 'href="/web/#run-errors"' not in home
+    assert 'id="run-errors"' not in home and 'href="/web/#run-errors"' not in home
+    assert "ошибк" not in home.split('id="run-panel"', 1)[1].split("</section>", 1)[0]  # чужие ошибки администратору не показываются
+    assert "В последней проверке ошибок не было." in client.get("/web/dashboard/errors").text
+
+
+def test_error_fixed_by_later_successful_check_disappears(client: TestClient, engine: Engine) -> None:
+    # Просьба владельца 29.11.2026: после выборочной проверки с карточки, которая прошла нормально, ошибка висела —
+    # список брал все сбои последнего общего запуска, даже исправленные.
+    owner, stranger = admin(engine), account_with_list(engine, items=1)
+    finished_run_with_failures(engine, owner, stranger)
+    link = sql(engine, "SELECT l.tracked_link_id FROM item_links l JOIN users u ON u.id = l.user_id WHERE u.login = :l ORDER BY l.id LIMIT 1", l=owner)
+    run = sql(engine, "INSERT INTO parse_runs (kind, status, total, created_at, finished_at) VALUES ('on_add', 'finished', 1, :t, :t) RETURNING id", t=NOW)
+    task = sql(engine, "INSERT INTO check_tasks (run_id, tracked_link_id, status, finished_at, created_at) VALUES (:r, :l, 'done', :t, :t) RETURNING id",
+               r=run, l=link, t=NOW + timedelta(minutes=1))
+    sql(engine, "INSERT INTO price_observations (tracked_link_id, task_id, checked_at, status, price_minor, availability, region_code, confirmation, source) "
+                "VALUES (:l, :k, :t, 'ok', 120000, 'in_stock', 'spb', 'confirmed', 'site_data') RETURNING id", l=link, k=task, t=NOW + timedelta(minutes=1))
+    sign_in(client, owner)
+
+    home = client.get("/web/").text
+
+    assert 'id="run-errors"' not in home and 'href="/web/#run-errors"' not in home
+    assert "проверено 1 из 3" in home  # итог запуска остаётся как был
     assert "В последней проверке ошибок не было." in client.get("/web/dashboard/errors").text
 
 

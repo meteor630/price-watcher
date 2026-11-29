@@ -29,16 +29,12 @@
   <p class="alert alert--warn">Worker не на связи больше 2 минут — задания ждут. Проверьте компьютер, на котором он запущен.</p>
   {% endif %}
   {% elif run.status == "finished" and run.finished_at %}
-  {# Итог последней проверки — две строки: когда, затем цифры одной строкой; какие ошибки — панель «Не удалось проверить» внизу главной. #}
+  {# Итог последней проверки — две строки: когда, затем цифры одной строкой; ошибки — только свои и ещё не исправленные (панель «Не удалось проверить» внизу главной). #}
   <p class="run-panel__line">Последняя проверка <span class="num">{{ moscow_day_time(run.finished_at) }}</span></p>
   <p class="run-facts num">
     <span class="run-facts__item"><span class="dot dot--ok" aria-hidden="true"></span>проверено {{ run.done }} из {{ run.total }}</span>
-    {% if run.failed %}
     {% if run_failures is defined and run_failures %}
-    <a class="run-facts__item run-facts__item--bad" href="/web/#run-errors"><span class="dot dot--bad" aria-hidden="true"></span>{{ count_word(run.failed, "ошибка", "ошибки", "ошибок") }} — какие?</a>
-    {% else %}
-    <span class="run-facts__item run-facts__item--bad"><span class="dot dot--bad" aria-hidden="true"></span>{{ count_word(run.failed, "ошибка", "ошибки", "ошибок") }} в товарах других пользователей</span>
-    {% endif %}
+    <a class="run-facts__item run-facts__item--bad" href="/web/#run-errors"><span class="dot dot--bad" aria-hidden="true"></span>{{ count_word(run_failures, "ошибка", "ошибки", "ошибок") }} — какие?</a>
     {% endif %}
     {% if run.elapsed is not none %}<span class="run-facts__item"><span class="dot" aria-hidden="true"></span>заняла {{ duration_text(run.elapsed) }}</span>{% endif %}
   </p>

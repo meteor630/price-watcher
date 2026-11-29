@@ -544,6 +544,14 @@ class SqlQueueRepository:
             .where(
                 check_tasks.c.run_id == run_id, check_tasks.c.status == "failed", check_tasks.c.error_code.is_not(None),
                 item_links.c.valid_to.is_(None), items.c.user_id == user_id, items.c.deleted_at.is_(None),
+                # Ошибка исправлена: после неё ссылка проверилась удачно (например, выборочной проверкой с карточки).
+                ~exists(
+                    select(price_observations.c.id).where(
+                        price_observations.c.tracked_link_id == check_tasks.c.tracked_link_id,
+                        price_observations.c.status == "ok",
+                        price_observations.c.checked_at > check_tasks.c.finished_at,
+                    )
+                ),
             )
             .order_by(items.c.name, items.c.id, tracked_links.c.store_id)
         )
