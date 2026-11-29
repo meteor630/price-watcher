@@ -28,6 +28,7 @@ from pricewatch.application.dashboard import run_status
 from pricewatch.application.item import item_chart, item_detail, update_item_settings
 from pricewatch.application.manual_checks import item_check_state
 from pricewatch.application.ports import UNCHANGED
+from pricewatch.application.price_targets import price_target_view, set_price_target
 from pricewatch.application.purchases import archive_item, purchase_form, purchase_item, return_to_list
 from pricewatch.application.web_auth import SessionUser
 from pricewatch.domain.charts import ChartRange
@@ -87,6 +88,24 @@ async def item_settings(request: Request, item_id: EntityId, session: SessionUse
     else:
         html = await run_in_threadpool(_item_page, request, session, item_id, flash)
     return HTMLResponse(html)
+
+
+@router.post("/web/items/{item_id}/target")
+async def item_target(request: Request, item_id: EntityId, session: SessionUser = Depends(web_user)) -> HTMLResponse:
+    """Порог цены для сообщения в Telegram; неверная сумма — ошибка у поля, введённое не теряется."""
+    form = await read_form(request)
+    raw = form.get("target_price", "")
+    context = get_context(request)
+    error = False
+    try:
+        await run_in_threadpool(set_price_target, context.unit_of_work(), session.user, item_id, raw)
+    except PriceWatcherError as failure:
+        if failure.code is not ErrorCode.VALIDATION_ERROR:
+            raise
+        error = True
+    target = await run_in_threadpool(price_target_view, context.unit_of_work(), session.user, item_id)
+    extra = {"target_raw": raw[:20], "target_error": True} if error else {}
+    return HTMLResponse(render("fragments/price_target.html", target=target, **extra))
 
 
 @router.get("/web/items/{item_id}/purchase")
@@ -230,9 +249,10 @@ def _item_page(request: Request, session: SessionUser, item_id: int, flash: str 
     store_id = detail.best_store.store_id if detail.best_store else (detail.chart_stores[0].store_id if detail.chart_stores else None)
     points = [] if store_id is None else item_chart(context.unit_of_work(), session.user, item_id, store_id, ChartRange.MONTH, now)
     check = item_check_state(context.unit_of_work(), session.user, item_id, now)
+    target = price_target_view(context.unit_of_work(), session.user, item_id) if detail.state is ItemState.ACTIVE else None
     return render(
         "item.html", session_user=session, header_run=run_status(context.unit_of_work(), session.user, context.clock()), detail=detail,
-        store_id=store_id, chart_range=ChartRange.MONTH, points=points, flash_message=flash, toast=toast, undo_token=undo_token, check=check,
+        store_id=store_id, chart_range=ChartRange.MONTH, points=points, flash_message=flash, toast=toast, undo_token=undo_token, check=check, target=target,
     )
 
 

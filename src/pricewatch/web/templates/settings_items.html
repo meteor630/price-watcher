@@ -48,7 +48,7 @@
                     hx-post="/web/items/order" hx-vals='{"ids": "{{ swapped_order(entry.siblings, index, index + 1) if index < entry.siblings | length - 1 else '' }}", {{ common }}}'
                     hx-select="#page-rest" hx-target="#page-rest" hx-swap="outerHTML" hx-select-oob="#flash">↓</button>
           </span>
-          <button class="btn btn--ghost btn--small" type="button" hx-get="/web/items/{{ entry.row.item_id }}/edit" hx-target="#dialog" hx-swap="innerHTML">Изменить</button>
+          <button class="btn btn--ghost btn--small" type="button" hx-get="/web/items/{{ entry.row.item_id }}/edit{% if overview.selected %}?filter={{ overview.selected }}{% endif %}" hx-target="#dialog" hx-swap="innerHTML">Изменить</button>
           <button class="btn btn--danger btn--small" type="button" hx-post="/web/items/{{ entry.row.item_id }}/delete"
                   hx-vals='{"version": "{{ entry.row.version }}", "filter": "{{ overview.selected or '' }}"}'
                   hx-select="#page-rest" hx-target="#page-rest" hx-swap="outerHTML" hx-select-oob="#flash">Удалить</button>
@@ -59,5 +59,5 @@
   </ul>
   {% endif %}
 </div>
-<div id="dialog">{% if form %}{% include "fragments/item_form.html" %}{% endif %}</div>
+<div id="dialog">{% if form %}{% set list_filter = overview.selected %}{% include "fragments/item_form.html" %}{% endif %}</div>
 {% endblock %}

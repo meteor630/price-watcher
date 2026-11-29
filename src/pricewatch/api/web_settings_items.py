@@ -47,12 +47,13 @@ def items_page(request: Request, category: int | None = None, edit: int | None =
 
 @router.get("/web/settings/items/new")
 def new_item_dialog(request: Request, category: int | None = None, session: SessionUser = Depends(web_user)) -> HTMLResponse:
-    return HTMLResponse(render("fragments/item_form.html", form=_form(request, session, None, category), results=[]))
+    return HTMLResponse(render("fragments/item_form.html", form=_form(request, session, None, category), results=[], list_filter=category))
 
 
 @router.get("/web/items/{item_id}/edit")
-def edit_item_dialog(request: Request, item_id: EntityId, session: SessionUser = Depends(web_user)) -> HTMLResponse:
-    return HTMLResponse(render("fragments/item_form.html", form=_form(request, session, item_id, None), results=[]))
+def edit_item_dialog(request: Request, item_id: EntityId, filter: int | None = None,  # noqa: A002 — категория списка «Товары»
+                     session: SessionUser = Depends(web_user)) -> HTMLResponse:
+    return HTMLResponse(render("fragments/item_form.html", form=_form(request, session, item_id, None), results=[], list_filter=filter))
 
 
 @router.get("/web/settings/group-options")

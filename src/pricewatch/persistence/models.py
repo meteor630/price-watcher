@@ -152,6 +152,10 @@ class ItemRow(Base):
     purchase_store_id: Mapped[int | None] = mapped_column(BigInteger)
     purchase_baseline_minor: Mapped[int | None] = mapped_column(BigInteger)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Порог цены за штуку для сообщения в Telegram; target_alerted — сообщение о падении до порога уже ушло
+    # (сбрасывается, когда цена снова выше порога или порог меняют).
+    target_price_minor: Mapped[int | None] = mapped_column(BigInteger)
+    target_alerted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     position: Mapped[int] = mapped_column(Integer, nullable=False)
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="1")
     created_at: Mapped[datetime] = _created_at()
@@ -183,6 +187,8 @@ class ItemRow(Base):
         CheckConstraint("purchase_quantity BETWEEN 1 AND 999", name="purchase_quantity"),
         CheckConstraint("purchase_baseline_minor > 0", name="purchase_baseline"),
         CheckConstraint("(state = 'archived') = (archived_at IS NOT NULL)", name="archived_at_with_state"),
+        CheckConstraint("target_price_minor BETWEEN 1 AND 1000000000000", name="target_price"),
+        CheckConstraint("target_price_minor IS NOT NULL OR NOT target_alerted", name="target_alerted_with_price"),
         ForeignKeyConstraint(["purchase_store_id"], ["stores.id"]),
         # Цель составного ключа привязок ссылок: товар вместе с владельцем.
         UniqueConstraint("id", "user_id"),

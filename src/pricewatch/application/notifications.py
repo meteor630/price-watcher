@@ -14,6 +14,7 @@ from pricewatch.application.ports import BellNotification, UnitOfWork
 from pricewatch.application.runs import require_admin
 from pricewatch.domain.accounts import User
 from pricewatch.domain.days import MOSCOW
+from pricewatch.domain.money import format_rub
 
 PAGE_MAX = 100
 READ_IDS_MAX = 100
@@ -101,6 +102,11 @@ def notification_text(kind: str, payload: dict[str, object]) -> tuple[str, str |
         return f"{text}{' — ' + message if message else ''}. Номер ошибки {payload['error_id']}.", None
     if kind == "run_summary":
         return ("Проверка завершена: изменения есть." if payload["changed"] else "Проверка завершена: изменений нет."), "/web/"
+    if kind == "price_target":
+        where = f" в «{payload['store']}»" if payload.get("store") else ""
+        link = f" {payload['url']}" if payload.get("url") else ""
+        price, target = format_rub(int(str(payload["price_minor"]))), format_rub(int(str(payload["target_minor"])))
+        return f"Цена упала до вашего порога: «{payload['name']}» — {price}{where} (порог {target}).{link}", f"/web/items/{payload['item_id']}"
     if kind == "backup_failed":
         started = datetime.fromisoformat(str(payload["started_at"])).astimezone(MOSCOW)
         reason = BACKUP_FAILURES.get(str(payload["error_code"]), str(payload["error_code"]))

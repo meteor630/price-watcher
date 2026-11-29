@@ -38,6 +38,7 @@ class Jobs(Protocol):
     def watch(self, now: datetime) -> WatchReport: ...
     def watch_backups(self, now: datetime) -> BackupAlerts: ...
     def send_run_summaries(self, now: datetime) -> int: ...
+    def send_price_alerts(self, now: datetime) -> int: ...
 
 
 class Scheduler:
@@ -89,6 +90,9 @@ class Scheduler:
         summarized = self._jobs.send_run_summaries(now)
         if summarized:
             logger.info("Сводки проверки созданы", extra={"runs": summarized})
+        alerts = self._jobs.send_price_alerts(now)
+        if alerts:
+            logger.info("Сообщения о цене ниже порога созданы", extra={"items": alerts})
         deleted = self._jobs.delete_blocked_users_data(now)
         if deleted:
             logger.info("Данные заблокированных пользователей удалены", extra={"users": deleted})

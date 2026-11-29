@@ -259,6 +259,24 @@ class ItemRepository(Protocol):
     def return_to_list(self, user_id: int, item_id: int, version: int) -> Item:
         """Купленный или архивный товар — снова «в списке» на прежнем месте; данные покупки стираются."""
         ...
+    def price_target(self, user_id: int, item_id: int) -> "PriceTarget":
+        """Порог цены своего неудалённого товара; чужой или удалённый — NOT_FOUND."""
+        ...
+    def set_price_target(self, user_id: int, item_id: int, target_minor: int | None) -> None:
+        """Задать или снять порог; отметка «сообщение ушло» сбрасывается. Чужой или удалённый — NOT_FOUND."""
+        ...
+    def price_targets(self, user_id: int) -> list["PriceTarget"]:
+        """Товары «в списке» с порогом цены, по номеру."""
+        ...
+    def mark_target_alerted(self, item_id: int, alerted: bool) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PriceTarget:
+    item_id: int
+    name: str
+    target_minor: int | None
+    alerted: bool
 
 
 class PersonalDataRepository(Protocol):

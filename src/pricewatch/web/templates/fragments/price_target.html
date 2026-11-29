@@ -1,0 +1,24 @@
+{# Порог цены в карточке товара: сообщение в Telegram, когда цена за штуку станет не выше порога. Ответ на сохранение — этот же блок. #}
+<section class="section panel-box price-target" id="price-target" aria-labelledby="target-title">
+  <h2 id="target-title" class="section__title">Сообщить о снижении цены</h2>
+  <form class="price-target__form" hx-post="/web/items/{{ target.item_id }}/target" hx-target="#price-target" hx-swap="outerHTML" hx-disabled-elt="find button">
+    <label class="field__label" for="target-price">Цена за штуку не выше, ₽</label>
+    <div class="price-target__row">
+      <input class="input price-target__input num" id="target-price" name="target_price" type="text" inputmode="decimal" maxlength="20" autocomplete="off"
+             placeholder="например, 12 990" value="{{ target_raw if target_raw is defined else target.target_input }}"
+             {% if target_error is defined and target_error %}aria-invalid="true" aria-describedby="target-error"{% endif %}>
+      <button class="btn btn--primary btn--small" type="submit">Сохранить</button>
+    </div>
+    {% if target_error is defined and target_error %}<p class="field__error" id="target-error">Введите сумму в рублях, например 12 990 или 12 990,50.</p>{% endif %}
+  </form>
+  {% if target.target_text %}
+  <button class="btn btn--ghost btn--small price-target__clear" type="button" hx-post="/web/items/{{ target.item_id }}/target" hx-vals='{"target_price": ""}'
+          hx-target="#price-target" hx-swap="outerHTML" hx-disabled-elt="this">Убрать порог</button>
+  {% endif %}
+  <p class="price-target__status muted" role="status">
+    {% if target.target_text and target.alerted %}Цена уже {{ target.target_text }} или ниже — сообщение отправлено. Следующее придёт, когда цена поднимется выше порога и снова опустится.
+    {% elif target.target_text %}Пришлю сообщение в Telegram, когда цена за штуку станет {{ target.target_text }} или ниже.
+    {% else %}Порог не задан.{% endif %}
+  </p>
+  {% if not target.telegram_linked %}<p class="price-target__status muted">Сообщение приходит в Telegram — сначала привяжите его в <a href="/web/settings/profile">профиле</a>.</p>{% endif %}
+</section>

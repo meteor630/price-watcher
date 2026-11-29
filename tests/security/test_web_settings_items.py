@@ -73,6 +73,24 @@ def test_new_item_dialog(client: TestClient, engine: Engine) -> None:
     no_inline_code(html)
 
 
+def test_item_dialogs_keep_list_filter(client: TestClient, engine: Engine) -> None:
+    """После сохранения товара список остаётся в выбранной категории, а не сбрасывается на «Все»."""
+    login = account_with_list(engine, items=1)
+    sign_in(client, login)
+    (item_id, _, _, category, _), = user_items(engine, login)
+    hidden = f'<input type="hidden" name="filter" value="{category}">'
+
+    filtered = client.get(PAGE, params={"category": category}).text
+    new_dialog = client.get("/web/settings/items/new", params={"category": category}).text
+    edit_dialog = client.get(f"/web/items/{item_id}/edit", params={"filter": category}).text
+    opened = client.get(PAGE, params={"category": category, "new": 1}).text
+    unfiltered = client.get("/web/settings/items/new").text
+
+    assert f'hx-get="/web/items/{item_id}/edit?filter={category}"' in filtered
+    assert hidden in new_dialog and hidden in edit_dialog and hidden in opened
+    assert 'name="filter" value=""' in unfiltered
+
+
 def test_create_item_with_links_keeps_dialog_and_reports_bad_link(client: TestClient, engine: Engine) -> None:
     login = account_with_list(engine, items=0)
     sign_in(client, login)

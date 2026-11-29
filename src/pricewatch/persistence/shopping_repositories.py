@@ -14,7 +14,7 @@ from datetime import datetime
 from sqlalchemy import Connection, Row, Select, Table, Update, bindparam, delete, exists, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from pricewatch.application.ports import UNCHANGED, ItemChanges, NewItem, PurgedCounts
+from pricewatch.application.ports import UNCHANGED, ItemChanges, NewItem, PriceTarget, PurgedCounts
 from pricewatch.domain.errors import ErrorCode, PriceWatcherError
 from pricewatch.domain.names import (
     CATEGORY_NAME_MAX,
@@ -563,6 +563,39 @@ class SqlItemRepository:
             "purchase_baseline_minor": None,
             "archived_at": None,
         })
+
+    def price_target(self, user_id: int, item_id: int) -> PriceTarget:
+        row = self.connection.execute(
+            select(items.c.id, items.c.name, items.c.target_price_minor, items.c.target_alerted)
+            .where(items.c.id == item_id, items.c.user_id == user_id, items.c.deleted_at.is_(None))
+        ).one_or_none()
+        if row is None:
+            raise _not_found()
+        return PriceTarget(row.id, row.name, row.target_price_minor, row.target_alerted)
+
+    def set_price_target(self, user_id: int, item_id: int, target_minor: int | None) -> None:
+        # Порог — не состав списка: версия товара не поднимается, чтобы открытые формы товара не получили конфликт.
+        changed = self.connection.execute(
+            update(items)
+            .where(items.c.id == item_id, items.c.user_id == user_id, items.c.deleted_at.is_(None))
+            .values(target_price_minor=target_minor, target_alerted=False, updated_at=func.now())
+        ).rowcount
+        if changed == 0:
+            raise _not_found()
+
+    def price_targets(self, user_id: int) -> list[PriceTarget]:
+        rows = self.connection.execute(
+            select(items.c.id, items.c.name, items.c.target_price_minor, items.c.target_alerted)
+            .where(items.c.user_id == user_id, items.c.deleted_at.is_(None), items.c.state == ItemState.ACTIVE.value,
+                   items.c.target_price_minor.is_not(None))
+            .order_by(items.c.id)
+        )
+        return [PriceTarget(row.id, row.name, row.target_price_minor, row.target_alerted) for row in rows]
+
+    def mark_target_alerted(self, item_id: int, alerted: bool) -> None:
+        self.connection.execute(
+            update(items).where(items.c.id == item_id, items.c.target_price_minor.is_not(None)).values(target_alerted=alerted)
+        )
 
     def _change_state(self, user_id: int, item_id: int, version: int, target: ItemState, values: dict[str, object]) -> Item:
         """Переход по правилам domain.purchases; состав «в списке» родителя меняется — его версия поднимается."""

@@ -93,6 +93,8 @@
   <div id="item-chart">{% include "fragments/item_chart.html" %}</div>
 </section>
 
+{% if target %}{% include "fragments/price_target.html" %}{% endif %}
+
 <div id="page-rest" class="item-columns">
   <section class="panel-box" aria-labelledby="offers-title">
     <h2 id="offers-title" class="section__title">Цены по магазинам</h2>

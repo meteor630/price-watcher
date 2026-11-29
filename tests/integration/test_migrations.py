@@ -58,6 +58,10 @@ def test_upgrade_downgrade_upgrade(empty_database_url: str) -> None:
 
     command.upgrade(config, "head")
     assert tables(empty_database_url) == TABLES
+    assert revision(empty_database_url) == "0018"
+
+    command.downgrade(config, "0017")
+    assert {"target_price_minor", "target_alerted"}.isdisjoint(columns(empty_database_url, "items"))
     assert revision(empty_database_url) == "0017"
 
     command.downgrade(config, "0016")

@@ -12,6 +12,8 @@
     <form class="form" {% if item %}data-close-on-success hx-post="/web/items/{{ item.id }}/edit"{% else %}hx-post="/web/settings/items"{% endif %}
           hx-select="#page-rest" hx-target="#page-rest" hx-swap="outerHTML" hx-select-oob="#dialog,#flash">
       {% if item %}<input type="hidden" name="version" value="{{ item.version }}">{% endif %}
+      {# Категория, выбранная в списке «Товары»: после сохранения список остаётся в ней. #}
+      <input type="hidden" name="filter" value="{{ list_filter if list_filter is defined and list_filter is not none else '' }}">
       {% if not item %}
       <div class="field">
         <label class="field__label" for="item-links">Ссылки на магазины</label>

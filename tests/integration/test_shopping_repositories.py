@@ -569,6 +569,8 @@ FOREIGN_CALLS: dict[str, Callable[[SqlUnitOfWork, int, dict[str, int]], object]]
     "items.purchase": lambda w, u, r: w.items.purchase(u, r["item"], 1, Purchase(datetime(2026, 10, 6, tzinfo=UTC), 100, 1, None), None),
     "items.archive": lambda w, u, r: w.items.archive(u, r["item"], 1, datetime(2026, 10, 6, tzinfo=UTC)),
     "items.return_to_list": lambda w, u, r: w.items.return_to_list(u, r["item"], 1),
+    "items.price_target": lambda w, u, r: w.items.price_target(u, r["item"]),
+    "items.set_price_target": lambda w, u, r: w.items.set_price_target(u, r["item"], 100),
 }
 
 
@@ -589,5 +591,7 @@ def test_foreign_calls_cover_every_repository_method() -> None:
         if not name.startswith("_")
     }
     # categories.create и list_active принимают только user_id — чужой записи там нет;
-    # чужие id в categories.reorder дают VALIDATION_ERROR (test_category_reorder_requires_exact_list).
-    assert expected - covered == {"categories.create", "categories.list_active", "categories.reorder"}
+    # чужие id в categories.reorder дают VALIDATION_ERROR (test_category_reorder_requires_exact_list);
+    # items.price_targets принимает только user_id, items.mark_target_alerted — только для планировщика по уже своим товарам
+    # (test_price_targets.py).
+    assert expected - covered == {"categories.create", "categories.list_active", "categories.reorder", "items.price_targets", "items.mark_target_alerted"}

@@ -112,6 +112,28 @@ services:
         condition: service_completed_successfully
     mem_limit: 512m
 
+  # Telegram-бот: к базе не подключается, с сайтом — только HTTP /internal/v1 (сеть edge: сайт и выход к api.telegram.org).
+  # Токены бота и сервиса — только в /srv/secrets/pricewatch/bot.env; переменных сайта бот не получает.
+  bot:
+    image: pricewatch-app
+    command: ["python", "-m", "pricewatch.bot"]
+    env_file: /srv/secrets/pricewatch/bot.env
+    environment:
+      PRICEWATCH_BOT_API_URL: http://app:8000
+    logging: *logging
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    networks:
+      edge:
+        ipv4_address: 172.31.250.4
+    depends_on:
+      app:
+        condition: service_healthy
+    mem_limit: 128m
+
   caddy:
     image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
     # Только 443: сертификат выпускается проверкой TLS-ALPN-01 на этом же порту, порт 80 не нужен.

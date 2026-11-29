@@ -32,6 +32,8 @@ class FakeJobs:
         self.watched_at: list[datetime] = []
         self.summarized = 0
         self.summarized_at: list[datetime] = []
+        self.alerts = 0
+        self.alerted_at: list[datetime] = []
         self.backup_alerts = BackupAlerts()
         self.backups_watched_at: list[datetime] = []
         self.fail: Exception | None = None
@@ -72,6 +74,10 @@ class FakeJobs:
     def send_run_summaries(self, now: datetime) -> int:
         self.summarized_at.append(now)
         return self.summarized
+
+    def send_price_alerts(self, now: datetime) -> int:
+        self.alerted_at.append(now)
+        return self.alerts
 
     def watch_backups(self, now: datetime) -> BackupAlerts:
         self.backups_watched_at.append(now)
@@ -256,3 +262,17 @@ def test_backup_watch_every_tick_and_alerts_logged(caplog: pytest.LogCaptureFixt
     stale = [r for r in caplog.records if r.getMessage() == "Удачной резервной копии нет дольше 36 часов"]
     assert len(failed) == 1 and failed[0].levelno == logging.WARNING and failed[0].backup_id == 12  # type: ignore[attr-defined]
     assert len(stale) == 1 and stale[0].levelno == logging.WARNING
+
+
+def test_price_alerts_every_tick_and_logged(caplog: pytest.LogCaptureFixture) -> None:
+    jobs = FakeJobs()
+    jobs.alerts = 3
+
+    with caplog.at_level(logging.INFO):
+        Scheduler(jobs, clock=Clock(msk(8))).tick()
+        jobs.alerts = 0
+        Scheduler(jobs, clock=Clock(msk(8, 1))).tick()
+
+    assert jobs.alerted_at == [msk(8), msk(8, 1)]
+    records = [r for r in caplog.records if r.getMessage() == "Сообщения о цене ниже порога созданы"]
+    assert len(records) == 1 and records[0].items == 3  # type: ignore[attr-defined]

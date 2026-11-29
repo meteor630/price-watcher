@@ -20,6 +20,7 @@ from pricewatch.application.idempotency import purge_expired
 from pricewatch.application.ports import PurgedCounts
 from pricewatch.application.retention import delete_blocked_users_data, purge_deleted
 from pricewatch.application.runs import ExpiredLeases, ScheduledStart, expire_leases, schedule_times, start_scheduled_run
+from pricewatch.application.price_targets import send_price_alerts
 from pricewatch.application.summaries import send_run_summaries
 from pricewatch.application.watchdog import WatchReport, watch
 from pricewatch.backup.service import BackupService
@@ -66,6 +67,9 @@ class SqlJobs:
 
     def send_run_summaries(self, now: datetime) -> int:
         return send_run_summaries(SqlUnitOfWork(self._engine), now)
+
+    def send_price_alerts(self, now: datetime) -> int:
+        return send_price_alerts(SqlUnitOfWork(self._engine), now)
 
     def watch_backups(self, now: datetime) -> BackupAlerts:
         return watch_backups(SqlUnitOfWork(self._engine), now)

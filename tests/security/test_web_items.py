@@ -148,3 +148,32 @@ def test_category_rows_link_to_item_and_have_controls(client: TestClient, engine
     html = client.get(f"/web/categories/{category}").text
 
     assert f'href="/web/items/{item}"' in html and 'class="check"' in html and 'class="stepper"' in html
+
+
+def target_of(engine: Engine, item: int) -> tuple[int | None, bool]:
+    with engine.connect() as db:
+        return tuple(db.execute(text("SELECT target_price_minor, target_alerted FROM items WHERE id = :i"), {"i": item}).one())  # type: ignore[return-value]
+
+
+def test_price_target_set_bad_clear_csrf_and_foreign(client: TestClient, engine: Engine) -> None:
+    login = account_with_list(engine, items=1)
+    item, version, _, _ = item_of(engine, login)
+    sign_in(client, login)
+
+    page = client.get(f"/web/items/{item}").text
+    saved = client.post(f"/web/items/{item}/target", data={"target_price": "12 990,5"}, headers=htmx(client))
+    bad = client.post(f"/web/items/{item}/target", data={"target_price": "дёшево<b>"}, headers=htmx(client))
+    no_csrf = client.post(f"/web/items/{item}/target", data={"target_price": "1"}, headers={"HX-Request": "true", "Origin": ORIGIN})
+
+    assert 'id="price-target"' in page and "Порог не задан." in page and "привяжите его в" in page
+    no_inline_code(page)
+    assert saved.status_code == 200 and 'value="12990,50"' in saved.text and "Убрать порог" in saved.text
+    assert bad.status_code == 200 and 'aria-invalid="true"' in bad.text and "дёшево&lt;b&gt;" in bad.text and "<b>" not in bad.text
+    assert no_csrf.status_code == 403 and target_of(engine, item) == (1_299_050, False)
+    assert item_of(engine, login)[1] == version  # порог не поднимает версию товара
+
+    cleared = client.post(f"/web/items/{item}/target", data={"target_price": ""}, headers=htmx(client))
+    assert "Порог не задан." in cleared.text and target_of(engine, item) == (None, False)
+
+    sign_in(client, account_with_list(engine, items=0))
+    assert client.post(f"/web/items/{item}/target", data={"target_price": "5"}, headers=htmx(client)).status_code == 404
